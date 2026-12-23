@@ -25,6 +25,10 @@ class LoadedInput:
     name: str  # basename만 보관한다
     sha256: str
     file_format: str = "WAV"
+    # explicit | sidecar | ichl | sidecar+ichl | filename | truehd_sibling | track_count | folder
+    layout_source: str = "explicit"
+    from_ichl: bool = False
+    notes: tuple[str, ...] = ()
 
 
 @dataclass
@@ -149,7 +153,37 @@ def _load_folder(folder, layout_arg):
             for key, col in (("l", sp.left_idx), ("r", sp.right_idx)):
                 v = ears[sp.name][key]
                 out[:len(v), col] = v
-    return LoadedInput(out, fs0, base, folder.name, _sha256(files))
+    return LoadedInput(out, fs0, base, folder.name, _sha256(files),
+                       layout_source="folder" if layout_arg == "auto" else "explicit")
+
+
+def _resolve_partial_truehd(path, x, fs, order, m):
+    """부분 TrueHD를 같은 폴더의 hrir.wav 또는 hesuvi.wav와 샘플 단위로 대조한다. 반환: (layout, 형제 파일명)."""
+    siblings = {p.name.lower(): p for p in path.parent.iterdir() if p.is_file()}
+    reasons = []
+    for wanted in ("hrir.wav", "hesuvi.wav"):
+        sibling = siblings.get(wanted)
+        if sibling is None:
+            continue
+        try:
+            y, sibling_fs = _read(sibling)
+            spec = layouts.resolve_layout(y.shape[1], "auto", layouts.find_sidecar(sibling), sibling)
+        except (ValueError, RuntimeError, OSError):
+            reasons.append(f"{sibling.name}: 읽거나 배치를 해석할 수 없음")
+            continue
+        by_name = {s.name: s for s in spec.speakers if s.role != "lfe"}
+        active = [sp for sp in (by_name.get(name) for name in order)
+                  if sp is not None and np.any(y[:, sp.left_idx]) and np.any(y[:, sp.right_idx])]
+        if sibling_fs == fs and len(active) == m and all(
+                np.array_equal(x[:, [2 * i, 2 * i + 1]], y[:, [sp.left_idx, sp.right_idx]])
+                for i, sp in enumerate(active)):
+            tracks = [f"{sp.name}-{ear}" for sp in active for ear in ("left", "right")]
+            return layouts.layout_from_tracks(f"truehd-{m}ch", tracks), sibling.name
+        reasons.append(f"{sibling.name}: 활성 채널 또는 샘플이 일치하지 않음")
+    raise ValueError(
+        f"{path.name}: 부분 TrueHD(스피커 {m}개)의 트랙 구성을 확인할 수 없습니다"
+        f"({'; '.join(reasons) or '같은 폴더에 hrir.wav, hesuvi.wav 없음'}). "
+        "--layout <json> 또는 <입력>.channels.txt를 지정하세요.")
 
 
 def load_input(path, layout_arg="auto"):
@@ -162,14 +196,17 @@ def load_input(path, layout_arg="auto"):
     info = sf.info(str(path))
     x, fs = _read(path)
     check_not_sweep(x, fs, path.name)
-    sidecar = None
-    for candidate in (Path(f"{path}.channels.txt"), path.with_suffix(".channels.txt")):
-        if candidate.is_file():
-            sidecar = candidate
-            break
-    layout = layouts.resolve_layout(x.shape[1], layout_arg, sidecar)
+    if layout_arg != "auto":
+        layout, source, notes = layouts.resolve_layout(x.shape[1], layout_arg), "explicit", ()
+    else:
+        layout, source, notes = layouts.resolve_layout_auto(x.shape[1], layouts.find_sidecar(path), path)
+        if source == "truehd_sibling":
+            _, order, m = layout
+            layout, sibling = _resolve_partial_truehd(path, x, fs, order, m)
+            notes = (f"{sibling}와 샘플이 일치해 부분 TrueHD의 트랙 구성을 결정했습니다.",)
     fmt = info.format if info.format in ("WAV", "WAVEX", "RF64") else "WAV"
-    return LoadedInput(x, fs, layout, path.name, _sha256([path]), fmt)
+    return LoadedInput(x, fs, layout, path.name, _sha256([path]), fmt, source,
+                       source in ("ichl", "sidecar+ichl"), notes)
 
 
 def estimate_noise_floor(x_orig, fs_in, active_speakers, t0s_orig):
@@ -292,8 +329,10 @@ def save_wav(path, y, fs, subtype="FLOAT", file_format="WAV"):
     sf.write(str(path), data, fs, subtype=subtype, format=file_format)
 
 
-def save_output(path, y, fs, layout, file_format="WAV"):
-    """WAV를 쓰고, 비표준 레이아웃이면 <output>.channels.txt도 쓴다."""
+def save_output(path, y, fs, layout, file_format="WAV", *, embed_ichl=False):
+    """WAV를 쓰고(embed_ichl이면 ICHL 청크 포함), 비표준 레이아웃이면 <output>.channels.txt도 쓴다."""
     save_wav(path, y, fs, "FLOAT", file_format)
+    if embed_ichl:
+        layouts.append_ichl_tracks(path, layout)
     if not layout.is_standard_layout:
         layouts.write_channels_sidecar(f"{os.fspath(path)}.channels.txt", layout)

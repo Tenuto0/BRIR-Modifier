@@ -6,9 +6,11 @@
 """
 import dataclasses
 import functools
+import hashlib
 import itertools
 import json
 import os
+import struct
 import sys
 import tempfile
 import time
@@ -407,9 +409,235 @@ def test_param_extremes_and_guards():
         expect_error(lambda: modify_brir.shape_file(src, src, layout_arg="5.1-12ch"), "입력 덮어쓰기 거부")
 
 
+# ---------------------------------------------------------------- Impulcifer-pip313 출력물
+# 기대 트랙 순서는 구현 상수를 쓰지 않고 여기에 따로 적는다
+SPEAKERS_16 = ("FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR", "WL", "WR",
+               "TFL", "TFR", "TSL", "TSR", "TBL", "TBR")
+ORDER_11 = ("FL", "FR", "FC", "BL", "BR", "SL", "SR", "TFL", "TFR", "TBL", "TBR")
+ORDER_13 = ("FL", "FR", "FC", "BL", "BR", "SL", "SR", "TFL", "TFR", "TSL", "TSR", "TBL", "TBR")
+COMPACT = {14: ("FL", "FR", "FC", "SL", "SR", "BL", "BR"),
+           16: ("FL", "FR", "SL", "SR", "BL", "BR", "TFL", "TFR")}
+
+
+def ear_tracks(names):
+    return tuple(f"{name}-{ear}" for name in names for ear in ("left", "right"))
+
+
+HESUVI_TRACKS = (
+    "FL-left", "FL-right", "SL-left", "SL-right", "BL-left", "BL-right", "FC-left",
+    "FR-right", "FR-left", "SR-right", "SR-left", "BR-right", "BR-left", "FC-right",
+) + ear_tracks(("WL", "WR", "TFL", "TFR", "TSL", "TSR", "TBL", "TBR"))
+
+
+def layout_of(tracks):
+    return layouts.layout_from_tracks("test", tracks)
+
+
+def save_in(tmp, folder, filename, x):
+    os.makedirs(os.path.join(tmp, folder), exist_ok=True)
+    path = os.path.join(tmp, folder, filename)
+    write_wav(path, x)
+    return path
+
+
+def check_filename_load(path, preset, tracks):
+    loaded = brir_io.load_input(path)
+    name = os.path.basename(path)
+    check(loaded.layout.name == preset, f"{name}: {loaded.layout.name} != {preset}")
+    check(loaded.layout.channel_labels == tracks, f"{name}: 트랙 매핑이 다름 {loaded.layout.channel_labels}")
+    check(loaded.layout_source == "filename", f"{name}: layout_source {loaded.layout_source}")
+    check(any(name.lower() in note for note in loaded.notes), f"{name}: notes에 파일명 안내가 없음 {loaded.notes}")
+    return loaded
+
+
+def check_impulcifer_names(tmp):
+    for n in range(16, 33, 2):
+        preset = {16: "7.1-16ch", 32: "standard-32ch"}.get(n, f"hrir-{n}ch")
+        tracks = ear_tracks(SPEAKERS_16[:n // 2])
+        check_filename_load(save_in(tmp, f"hrir{n}", "hrir.wav", make_brir(layout_of(tracks))), preset, tracks)
+    for n in range(14, 31, 2):
+        tracks = HESUVI_TRACKS[:n]
+        path = save_in(tmp, f"hesuvi{n}", "hesuvi.wav", make_brir(layout_of(tracks)))
+        check_filename_load(path, f"hesuvi-{n}ch", tracks)
+
+    tracks = ear_tracks(("FL", "FR"))
+    check_filename_load(save_in(tmp, "jdsp", "jamesdsp.wav", make_brir(layout_of(tracks))), "stereo-4ch", tracks)
+
+    x = make_brir(layouts.BUILTIN_LAYOUTS["standard-32ch"])
+    loaded = brir_io.load_input(save_in(tmp, "responses", "responses.wav", x))
+    check(loaded.layout.name == "standard-32ch", f"responses.wav: {loaded.layout.name}")
+    check(any("중간 파일" in note for note in loaded.notes), f"responses.wav 안내가 없음: {loaded.notes}")
+
+    for filename in ("headphone-responses.wav", "room-responses.wav"):
+        path = save_in(tmp, "measure", filename, x)
+        expect_error(lambda: brir_io.load_input(path), f"{filename} auto 거부")
+        check(brir_io.load_input(path, "standard-32ch").layout.name == "standard-32ch", f"{filename} 명시 우회 실패")
+
+
+def check_compact_output(path, compact):
+    name = os.path.basename(path)
+    check(layouts.read_ichl_tracks(path, compact.n_channels) == compact.channel_labels, f"{name}: ICHL 보존 실패")
+    side = layouts.parse_channels_sidecar(path + ".channels.txt", compact.n_channels)
+    check(layouts.same_mapping(side, compact), f"{name}: 사이드카 매핑이 다름")
+    loaded = brir_io.load_input(path)
+    check(loaded.layout_source == "sidecar+ichl" and loaded.from_ichl, f"{name}: {loaded.layout_source}")
+    check(layouts.same_mapping(loaded.layout, compact), f"{name}: 다시 읽은 매핑이 다름")
+
+
+def check_ichl_roundtrip(tmp):
+    for n, names in COMPACT.items():
+        compact = layout_of(ear_tracks(names))
+        x = make_brir(compact, rev_db=-3.0)
+        src = save_in(tmp, f"compact{n}", "compact.wav", x)
+        layouts.append_ichl_tracks(src, compact)
+        loaded = brir_io.load_input(src)
+        check(loaded.layout_source == "ichl" and loaded.from_ichl and loaded.notes, f"{n}ch: {loaded.layout_source}")
+        check(loaded.layout.channel_labels == compact.channel_labels, f"{n}ch ICHL 매핑이 다름")
+        standard = layouts.BUILTIN_LAYOUTS[layouts.AUTO_LAYOUTS[n]]
+        check(not layouts.same_mapping(loaded.layout, standard), f"{n}ch 시험 배치가 표준 배치와 같음")
+
+        saved = os.path.join(os.path.dirname(src), "saved.wav")
+        brir_io.save_output(saved, loaded.x, loaded.fs, loaded.layout, embed_ichl=True)
+        check_compact_output(saved, compact)
+
+        shaped = os.path.join(os.path.dirname(src), "shaped.wav")
+        report, _ = modify_brir.shape_file(src, shaped, config=quick_config(), progress=log)
+        check_compact_output(shaped, compact)
+        with open(shaped, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        with open(shaped + ".report.json", encoding="utf-8") as fh:
+            stored = json.load(fh)
+        check(report["output_sha256"] == stored["output_sha256"] == digest, f"{n}ch output_sha256 불일치")
+
+        layouts.write_channels_sidecar(src + ".channels.txt", standard)
+        expect_error(lambda: brir_io.load_input(src), f"{n}ch 사이드카/ICHL 불일치")
+
+        path = save_in(tmp, f"priority{n}", "hrir.wav" if n == 16 else "hesuvi.wav", x)
+        layouts.append_ichl_tracks(path, compact)
+        check(brir_io.load_input(path).layout_source == "ichl", f"{n}ch ICHL이 파일명보다 우선하지 않음")
+
+
+def riff_chunk(chunk_id, payload, size=None):
+    size = len(payload) if size is None else size
+    return chunk_id + struct.pack("<I", size) + payload + b"\0" * (len(payload) % 2)
+
+
+def write_riff(path, data, fix_size=True):
+    data = bytearray(data)
+    if fix_size:
+        struct.pack_into("<I", data, 4, len(data) - 8)
+    with open(path, "wb") as fh:
+        fh.write(data)
+
+
+def check_ichl_broken(tmp):
+    layout = layouts.BUILTIN_LAYOUTS["stereo-4ch"]
+    with open(save_in(tmp, "broken", "plain.wav", make_brir(layout)), "rb") as fh:
+        base = fh.read()
+    tracks = list(layout.channel_labels)
+
+    def body(names=tracks, version=1):
+        return json.dumps({"version": version, "tracks": names}).encode("utf-8")
+
+    path = os.path.join(tmp, "broken", "bad.wav")
+    good = riff_chunk(b"ICHL", body())
+    write_riff(path, base + good)
+    check(layouts.read_ichl_tracks(path, 4) == tuple(tracks), "정상 ICHL을 읽지 못함")
+    cases = {
+        "중복": good + good,
+        "잘림": riff_chunk(b"ICHL", body(), size=len(body()) + 100),
+        "4096B 초과": riff_chunk(b"ICHL", body() + b" " * 4096),
+        "잘못된 JSON": riff_chunk(b"ICHL", b"{not json"),
+        "version 2": riff_chunk(b"ICHL", body(version=2)),
+        "version true": riff_chunk(b"ICHL", body(version=True)),
+        "트랙 수 불일치": riff_chunk(b"ICHL", body(tracks[:2])),
+        "비표준 이름": riff_chunk(b"ICHL", body(["XX-left", "XX-right", *tracks[2:]])),
+        "한쪽 귀": riff_chunk(b"ICHL", body([*tracks[:3], "FC-left"])),
+    }
+    for label, chunks in cases.items():
+        write_riff(path, base + chunks)
+        expect_error(lambda: layouts.read_ichl_tracks(path, 4), f"{label} read_ichl_tracks")
+        expect_error(lambda: brir_io.load_input(path), f"{label} auto")
+        check(brir_io.load_input(path, "stereo-4ch").layout.name == "stereo-4ch", f"{label}: --layout 우회 실패")
+
+    # ICHL이 없으면 컨테이너가 이상해도 기존 soundfile 입력을 그대로 받는다
+    with open(save_in(tmp, "broken", "plain16.wav", make_brir(layouts.BUILTIN_LAYOUTS["7.1-16ch"])), "rb") as fh:
+        base = fh.read()
+    compat = {
+        "크기 초과 청크": (base + riff_chunk(b"JUNK", b"abcd", size=1000), True),
+        "잘린 data 청크": (base[:-10], True),
+        "RIFF 크기 불일치": (base[:-10], False),
+    }
+    for label, (data, fix_size) in compat.items():
+        write_riff(path, data, fix_size)
+        check(layouts.read_ichl_tracks(path, 16) is None, f"{label}: None이 아님")
+        check(brir_io.load_input(path).layout.name == "7.1-16ch", f"{label}: 기존 입력 호환 실패")
+
+
+def check_truehd(tmp):
+    for filename, preset, order in (("truehd_11ch_11ch.wav", "truehd-7.0.4-22ch", ORDER_11),
+                                    ("truehd_13ch_13ch.wav", "truehd-7.0.6-26ch", ORDER_13)):
+        tracks = ear_tracks(order)
+        check_filename_load(save_in(tmp, preset, filename, make_brir(layout_of(tracks))), preset, tracks)
+
+    standard = layouts.BUILTIN_LAYOUTS["standard-32ch"]
+    ears = {s.name: [s.left_idx, s.right_idx] for s in standard.speakers}
+    full = make_brir(standard, rev_db=-3.0)
+    full[:, ears["TSL"] + ears["TSR"]] = 0.0
+    partial = full[:, [i for name in ORDER_11 for i in ears[name]]]
+    save_in(tmp, "partial", "hrir.wav", full)
+    path = save_in(tmp, "partial", "truehd_13ch_11ch.wav", partial)
+    loaded = brir_io.load_input(path)
+    check(loaded.layout_source == "truehd_sibling", f"부분 TrueHD: {loaded.layout_source}")
+    check(loaded.layout.channel_labels == ear_tracks(ORDER_11), "부분 TrueHD 매핑이 다름")
+    check(any("hrir.wav" in note for note in loaded.notes), f"형제 파일 안내가 없음: {loaded.notes}")
+
+    changed = partial.copy()
+    changed[2000, 0] += 0.1
+    write_wav(path, changed)
+    expect_error(lambda: brir_io.load_input(path), "샘플이 다른 부분 TrueHD")
+    alone = save_in(tmp, "alone", "truehd_13ch_11ch.wav", partial)
+    expect_error(lambda: brir_io.load_input(alone), "형제 없는 부분 TrueHD")
+
+    for filename, count in (("truehd_11ch_8ch.wav", 8), ("truehd_11ch_9ch.wav", 10)):
+        path = save_in(tmp, filename[:-4], filename, make_brir(layout_of(ear_tracks(ORDER_11[:count]))))
+        expect_error(lambda: brir_io.load_input(path), f"{filename} ({2 * count}ch)")
+
+
+def check_renamed(tmp):
+    x = make_brir(layouts.BUILTIN_LAYOUTS["7.1.4-24ch"])
+    path = save_in(tmp, "renamed", "renamed_room.wav", x)
+    expect_error(lambda: brir_io.load_input(path), "이름을 바꾼 24ch")
+
+    # LFE는 make_brir가 무음으로 두고 BL/SL에는 신호가 있다
+    path = save_in(tmp, "renamed", "renamed_30.wav", make_brir(layout_of(ear_tracks(SPEAKERS_16[:15]))))
+    try:
+        modify_brir.prepare(path)
+    except ValueError as exc:
+        check(all(text in str(exc) for text in ("한쪽 귀", "입력은 30트랙입니다", "hrir-30ch")), f"안내가 다름: {exc}")
+    else:
+        raise AssertionError("이름을 바꾼 30ch HRIR: ValueError가 발생해야 합니다")
+
+    path = save_in(tmp, "renamed", "renamed_16.wav", make_brir(layout_of(HESUVI_TRACKS[:16])))
+    prep = modify_brir.prepare(path)
+    check(prep["loaded"].layout.name == "7.1-16ch", f"renamed_16: {prep['loaded'].layout.name}")
+    check(prep["violations"], "renamed_16: 좌우 검사에 걸리지 않음")
+    check(prep["alternative_layouts"] == ["hesuvi-16ch"], f"대안이 다름: {prep['alternative_layouts']}")
+    check(modify_brir.inspection(prep)["alternative_layouts"] == ["hesuvi-16ch"], "진단 JSON에 대안이 없음")
+
+
+def test_impulcifer_outputs():
+    with tempfile.TemporaryDirectory() as tmp:
+        check_impulcifer_names(tmp)
+        check_ichl_broken(tmp)
+        check_truehd(tmp)
+        check_renamed(tmp)
+        check_ichl_roundtrip(tmp)
+
+
 TESTS = [test_ref_early_classify, test_short_t0, test_resample_roundtrip, test_layouts,
          test_synthetic_fallback, test_truncated_300ms, test_long_60hz_mode, test_lfe_modes,
-         test_workers_determinism, test_param_extremes_and_guards]
+         test_workers_determinism, test_param_extremes_and_guards, test_impulcifer_outputs]
 
 
 def main():

@@ -126,6 +126,26 @@
     ]));
   }
 
+  function renderAlternatives(names) {
+    const box = $("swap-alternatives");
+    box.hidden = !names.length;
+    // 상태 조회 때마다 버튼을 다시 만들면 초점과 클릭이 사라지므로 목록이 바뀔 때만 만든다
+    const key = names.join(",");
+    if (box.dataset.key === key) return;
+    box.dataset.key = key;
+    box.replaceChildren(...(names.length ? [
+      element("span", { textContent: "트랙 수로만 추정한 배치입니다. 다른 배치일 수 있습니다." }),
+      ...names.map((name) => {
+        const button = element("button", { type: "button", textContent: `${name}(으)로 전환` });
+        button.addEventListener("click", () => {
+          $("layout").value = name;
+          layoutChanged();
+        });
+        return button;
+      }),
+    ] : []));
+  }
+
   function renderInspect() {
     const current = currentInspect();
     const done = current && current.status === "done";
@@ -155,6 +175,10 @@
     $("swap-banner").hidden = !violations.length;
     $("swap-list").replaceChildren(...violations.map((v) =>
       element("li", { textContent: `${v.channel} (${v.reasons.join(", ")})` })));
+    renderAlternatives(violations.length ? current.result.alternative_layouts || [] : []);
+    const notes = (done && current.result.notes) || [];
+    $("inspect-notes").hidden = !notes.length;
+    $("inspect-notes").replaceChildren(...notes.map((note) => element("p", { textContent: note })));
     if (!done) return;
 
     const result = current.result;

@@ -70,7 +70,7 @@ python3 -m venv .venv
 ### 2. 변환
 
 ```powershell
-# 표준 32ch / 7.1 16ch, HeSuVi(Impulcifer) 14ch / 30ch: 자동 인식
+# 표준 32ch / 7.1 16ch, HeSuVi(Impulcifer) 14ch / 30ch, Impulcifer-pip313 출력물: 자동 인식
 .\.venv\Scripts\python skill/brir-modifier/scripts/modify_brir.py <입력.wav> <출력.wav>
 
 # 5.1 (12트랙)
@@ -85,6 +85,15 @@ python3 -m venv .venv
 # 커스텀 배치
 .\.venv\Scripts\python skill/brir-modifier/scripts/modify_brir.py <입력.wav> <출력.wav> --layout <배치.json>
 ```
+
+**Impulcifer-pip313 출력물**은 파일명을 바꾸지 않으면 자동 인식합니다.
+
+- `hrir.wav`(16~32ch), `hesuvi.wav`(14~30ch) 트림판, `jamesdsp.wav`, `responses.wav`(보정 전 중간 파일)
+- Compact BRIR의 `ICHL` 청크(출력에도 보존)
+- `truehd_11ch_*` / `truehd_13ch_*` (부분판은 같은 폴더의 `hrir.wav` 또는 `hesuvi.wav`와 샘플이 일치해야 함)
+- `Hangloose/`의 스피커별 WAV는 폴더 입력으로 지정
+
+측정 응답인 `headphone-responses.wav`, `room-responses.wav`는 자동 인식에서 거부합니다.
 
 트랙 순서는 [layouts.md](skill/brir-modifier/references/layouts.md)를 보세요. 특히 HeSuVi는 오른쪽 스피커의 귀 순서가 반대이고, `12/24/28` 트랙은 프로그램마다 해석이 다릅니다.
 
@@ -144,7 +153,7 @@ python3 -m venv .venv
 저장소 루트에서 실행합니다. 루트 `.venv`에 설치했다면 `python` 대신 `.\.venv\Scripts\python`(macOS / Linux: `.venv/bin/python`)을 쓰세요.
 
 ```bash
-# 범용 테스트: 합성 입력 9개 실행, 1번 기준 파일 테스트는 건너뜀
+# 범용 테스트: 합성 입력 10개 실행, 1번 기준 파일 테스트는 건너뜀
 python -B tests/test_universal.py
 
 # 기준 결과 재현 (외부 기준 파일 필요)
@@ -167,8 +176,10 @@ Windows, 16스레드 CPU 기준(`run_core` + `verify` 전체).
 | 기준 9.1.4 (13채널, `quality`, `workers=8` 자동) | 약 2분 22초 (`run_core` 125초 + `verify` 17초) |
 | 기준 9.1.4 (13채널, `quality`, `workers=1`) | 약 3분 31초 (`run_core` 196초 + `verify` 15초) |
 | 합성 5.1 (`fast` + 테스트 축소 설정, `workers=1`) | 약 28~38초 |
-| `test_gui.py` 전체 7개 | 약 1분 20초~2분 |
-| `test_universal.py` 전체 10개 | 약 3분 30초~5분 |
+| `test_gui.py` 7개 | 약 1분 20초~2분 |
+| `test_universal.py` 10개 | 약 3분 30초~5분 |
+
+테스트 시간은 Impulcifer 호환 테스트(각 파일 1개)를 추가하기 전의 실측입니다.
 
 PC와 전력·열 상태, 설정에 따라 달라집니다.
 

@@ -47,11 +47,14 @@ python scripts/modify_brir.py <입력> --inspect
 | `track_swap_violations` | 비어 있어야 정상 |
 | `lfe.lfe_mode` | `silent` / `scaled_fc_copy` / `passthrough` |
 | `early.pairs.*.mode` | 좌우 쌍별 `shift` / `ceil` / `synthetic` |
-| `notes` | 절단 경고 등 |
+| `notes` | 레이아웃 판정 근거(파일명·`ICHL`·부분 TrueHD 형제 파일), 중간 파일 안내, 절단 경고 |
+| `alternative_layouts` | 트랙 수만으로 추정해 다를 수 있는 배치(`hesuvi-16ch`, `hrir-30ch`) |
 
 ## 3. 사용자에게 물어볼 결정
 
-- 트랙 수가 `2/4/12/24/28`처럼 모호하면 `--layout` 또는 `.channels.txt`를 무엇으로 할지. 추측하지 않는다([layouts.md](references/layouts.md)).
+- 트랙 수가 모호하면(파일명·`ICHL`로도 정해지지 않음) `--layout` 또는 `.channels.txt`를 무엇으로 할지. 추측하지 않는다([layouts.md](references/layouts.md)).
+- Impulcifer 출력물은 파일명을 유지해 입력한다. `headphone-responses.wav`/`room-responses.wav`는 측정 파일이라 거부되며, 부분 TrueHD는 같은 폴더의 `hrir.wav`나 `hesuvi.wav`가 필요하다.
+- `alternative_layouts`가 있고 `track_swap_violations`나 한쪽 귀 무음 오류가 나면, 어느 배치인지 사용자에게 확인한다.
 - `track_swap_violations`가 있으면 트랙 매핑이 맞는지. 맞다고 확인된 경우에만 `--ignore-polarity-check`.
 - `synthetic`이 나오면 그대로 진행할지, `--early-mode shift|ceil`로 강제할지(강제는 모든 채널에 적용).
 - LFE가 `passthrough`(원본 유지) 또는 `scaled_fc_copy`(FC 비례 복사)로 판정된 것이 의도와 맞는지.

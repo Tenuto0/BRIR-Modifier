@@ -27,7 +27,7 @@ import numpy as np  # noqa: E402
 
 from gui import jobs as gui_jobs  # noqa: E402
 from gui.server import create_server  # noqa: E402
-from brir_modifier import core  # noqa: E402
+from brir_modifier import core, layouts  # noqa: E402
 from test_universal import LAYOUT_51, check, make_brir, write_wav  # noqa: E402
 
 QUICK = {"seed_pool": 4, "early_ap_seed_pool": 3, "early_control_count": 20, "workers": 1}
@@ -167,7 +167,8 @@ def wait_for(probe, timeout, what, interval=0.1):
         time.sleep(interval)
 
 
-def inspect(client, input_path, config, layout="auto"):
+def diagnose(client, input_path, config, layout="auto"):
+    """진단이 끝날 때까지 기다린다. 반환: (inspect_id, 진단 기록). 실패한 진단도 그대로 돌려준다."""
     reply = client.post("/api/inspect", {"input_path": input_path, "layout": layout, "early_mode": "auto",
                                          "config": config})
 
@@ -176,9 +177,13 @@ def inspect(client, input_path, config, layout="auto"):
         check(record["id"] == reply["inspect_id"], "다른 진단으로 바뀜")
         return record if record["status"] != "running" else None
 
-    record = wait_for(finished, 180, "진단")
+    return reply["inspect_id"], wait_for(finished, 180, "진단")
+
+
+def inspect(client, input_path, config, layout="auto"):
+    inspect_id, record = diagnose(client, input_path, config, layout)
     check(record["status"] == "done", f"진단 실패: {record['error']}")
-    return reply["inspect_id"]
+    return inspect_id
 
 
 def run_body(input_path, output_path, inspect_id, config, layout="auto"):
@@ -533,9 +538,31 @@ def test_gui_cli_sha256_match():
         check(read_bytes(cli_out + ".channels.txt") == read_bytes(gui_out + ".channels.txt"), "사이드카가 다름")
 
 
+def test_layout_candidates_and_renamed_30ch():
+    with tempfile.TemporaryDirectory() as tmp, running_server() as (_, client):
+        # hrir-30ch 합성은 LFE가 무음이고 BL/SL에는 신호가 있다
+        cases = (("renamed_30.wav", "hrir-30ch", 30, {"hrir-30ch"}),
+                 ("renamed_24.wav", "7.1.4-24ch", 24, {"7.1.4-24ch", "hrir-24ch", "hesuvi-24ch"}))
+        for filename, preset, n, wanted in cases:
+            path = os.path.join(tmp, filename)
+            write_wav(path, make_brir(layouts.BUILTIN_LAYOUTS[preset]))
+            _, record = diagnose(client, path, {})
+            check(record["status"] == "failed", f"{filename}: {record['status']}")
+            check(str(n) in record["error"], f"{filename}: {record['error']}")
+            check(wanted <= set(record["layout_candidates"]), f"{filename}: 후보 {record['layout_candidates']}")
+
+        path = os.path.join(tmp, "hesuvi.wav")
+        write_wav(path, make_brir(layouts.BUILTIN_LAYOUTS["hesuvi-16ch"]))
+        _, record = diagnose(client, path, {})
+        check(record["status"] == "done", f"hesuvi.wav: {record['error']}")
+        result = record["result"]
+        check(result["layout"]["name"] == "hesuvi-16ch", f"hesuvi.wav: {result['layout']['name']}")
+        check(any("hesuvi.wav" in note for note in result["notes"]), f"파일명 안내가 없음: {result['notes']}")
+
+
 TESTS = [test_security_and_mime, test_config_defaults_and_preservation, test_preview_matches_core,
          test_exit_codes_and_corrupt_report, test_exclusive_copy_no_overwrite, test_cancel_workers2_cleanup,
-         test_gui_cli_sha256_match]
+         test_gui_cli_sha256_match, test_layout_candidates_and_renamed_30ch]
 
 
 def main():

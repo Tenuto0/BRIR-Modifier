@@ -51,7 +51,14 @@ def prepare(input_path, layout_arg="auto", early_mode="auto", config=None):
     cfg = core.ShapeConfig() if config is None else config
     loaded = brir_io.load_input(input_path, layout_arg)
     x, fs, layout = loaded.x, loaded.fs, loaded.layout
-    speakers = layout.active_speakers(x)
+    alternatives = layouts.alternative_layouts_for(layout.name, loaded.layout_source)
+    try:
+        speakers = layout.active_speakers(x)
+    except ValueError as exc:
+        if not alternatives or "한쪽 귀" not in str(exc):
+            raise
+        raise ValueError(f"{exc} (입력은 {layout.n_channels}트랙입니다. "
+                         f"{', '.join(alternatives)}인지 확인하세요)") from exc
     if not speakers:
         raise ValueError("신호가 있는 방향 채널이 없습니다")
     t0s_orig = {sp.name: brir_io.speaker_t0(x, sp) for sp in speakers}
@@ -61,12 +68,13 @@ def prepare(input_path, layout_arg="auto", early_mode="auto", config=None):
     x_core, meta = brir_io.normalize_to_core(x, fs, layout, speakers)
     t0s = {sp.name: brir_io.speaker_t0(x_core, sp) for sp in speakers}
     early = early_fallback.classify_early_modes(x_core, speakers, t0s, noise_floor, cfg.early_db, early_mode)
-    notes = list(meta.advisories)
+    notes = [*loaded.notes, *meta.advisories]
     if layout.name == "stereo-2ch":
         notes.append("stereo-2ch는 FL 스피커 1개를 정면(center)으로 처리합니다")
     return {"loaded": loaded, "speakers": speakers, "config": cfg, "t0s_orig": t0s_orig,
             "noise_floor": noise_floor, "violations": violations, "lfe_info": lfe_info,
-            "x_core": x_core, "meta": meta, "t0s": t0s, "early": early, "notes": notes}
+            "x_core": x_core, "meta": meta, "t0s": t0s, "early": early, "notes": notes,
+            "alternative_layouts": alternatives}
 
 
 def inspection(prep):
@@ -79,7 +87,7 @@ def inspection(prep):
         "t0_ms": {k: v * 1000 / loaded.fs for k, v in prep["t0s_orig"].items()},
         "noise_floor": prep["noise_floor"], "track_swap_violations": prep["violations"],
         "lfe": prep["lfe_info"], "normalization": dataclasses.asdict(prep["meta"]),
-        "early": prep["early"], "notes": prep["notes"],
+        "early": prep["early"], "notes": prep["notes"], "alternative_layouts": prep["alternative_layouts"],
     })
 
 
@@ -124,8 +132,10 @@ def shape_file(input_path, output_path, *, layout_arg="auto", config=None, early
     if prep["violations"]:
         detail = ", ".join(f"{v['channel']}({'/'.join(v['reasons'])})" for v in prep["violations"])
         if not ignore_polarity:
+            alternatives = prep["alternative_layouts"]
+            hint = f" ({', '.join(alternatives)}인지 확인하세요)" if alternatives else ""
             raise ValueError(f"좌우 트랙이 뒤바뀐 것으로 보입니다: {detail}. "
-                             "--layout을 확인하거나 --ignore-polarity-check를 쓰세요")
+                             f"--layout을 확인하거나 --ignore-polarity-check를 쓰세요{hint}")
         notes.append(f"좌우 극성 검사 위반(무시): {detail}")
 
     result = core.run_core(
@@ -135,7 +145,7 @@ def shape_file(input_path, output_path, *, layout_arg="auto", config=None, early
 
     y48 = result.out_f32 if meta.is_exact_canonical else result.out_f64
     y = brir_io.denormalize_from_core(y48, meta, head)
-    brir_io.save_output(output_path, y, loaded.fs, loaded.layout, loaded.file_format)
+    brir_io.save_output(output_path, y, loaded.fs, loaded.layout, loaded.file_format, embed_ichl=loaded.from_ichl)
     with open(output_path, "rb") as fh:
         digest = hashlib.sha256(fh.read()).hexdigest()
     report = verify.build_report(
