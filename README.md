@@ -13,37 +13,16 @@
 
 - Python 3.10 이상
 - Windows, macOS, Linux (**검증은 Windows + Python 3.13.0에서만** 했고 macOS/Linux는 미확인)
-- `numpy`, `scipy`, `soundfile` ([requirements.txt](skill/brir-modifier/requirements.txt))
+- `numpy`, `scipy`, `soundfile` ([requirements.txt](requirements.txt))
 
-## 설치
+설치와 실행은 모두 **저장소 루트**가 기준입니다.
 
-`skill/brir-modifier` 폴더에서 실행합니다. 이후의 모든 명령도 이 폴더 기준입니다.
+## 빠른 시작 (GUI)
 
-```powershell
-# Windows PowerShell
-cd skill\brir-modifier
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-```
+- **Windows:** `start_gui.bat`을 더블클릭합니다. 패키지가 없으면 처음 실행 때 `.venv`를 만들고 패키지 3종을 자동 설치한 뒤 창을 엽니다(인터넷 연결 필요). 시스템 Python에 이미 설치돼 있으면 바로 실행합니다.
+- **macOS / Linux (미확인):** `./start_gui.sh` (실행 권한이 없으면 `chmod +x start_gui.sh`)
 
-```bash
-# macOS / Linux
-cd skill/brir-modifier
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-```
-
-검증에 쓴 버전을 그대로 설치하려면 `requirements-lock.txt`를 쓰세요. 낮은 Python 버전에서 설치가 안 되면 `requirements.txt`를 쓰세요.
-
-## GUI 앱 실행
-
-**저장소 루트**에서 실행합니다(아래 "빠른 시작"의 CLI 명령은 `skill/brir-modifier` 기준).
-
-```bash
-python -B brir_modifier_gui.py
-```
+명령행 옵션은 런처 뒤에 그대로 붙일 수 있습니다(예: `.\start_gui.bat --no-browser`).
 
 `127.0.0.1`에만 열리는 로컬 웹 화면이며, Chrome/Edge가 있으면 독립 창으로, 없으면 기본 브라우저로 엽니다. 콘솔에 출력되는 `URL:`에는 세션 토큰이 들어 있습니다.
 
@@ -58,35 +37,53 @@ python -B brir_modifier_gui.py
 - 진행 단계, 로그, 취소
 - 결과 리포트 요약과 권장 게인(`raw_convolver_gain_db`) 복사
 
-추가로 설치할 패키지는 없습니다(표준 라이브러리 + 기존 `requirements.txt`). 필요한 패키지가 없으면 `skill/brir-modifier/.venv`의 Python으로 다시 실행합니다. 네이티브 파일 대화상자는 `tkinter`를 사용하며, 없으면 경로를 직접 입력하세요. macOS/Linux에서의 GUI 실행은 **미확인**입니다.
+추가로 설치할 패키지는 없습니다(표준 라이브러리 + 기존 `requirements.txt`). `python -B brir_modifier_gui.py`로 직접 실행했는데 필요한 패키지가 없으면 루트 `.venv`(없으면 `skill/brir-modifier/.venv`)의 Python으로 다시 실행합니다. 네이티브 파일 대화상자는 `tkinter`를 사용하며, 없으면 경로를 직접 입력하세요. macOS/Linux에서의 GUI 실행은 **미확인**입니다.
 
-## 빠른 시작
+## 수동 설치 (저장소 루트 기준)
+
+```powershell
+# Windows PowerShell
+python -m venv .venv
+.\.venv\Scripts\python -m pip install -r requirements.txt
+```
+
+```bash
+# macOS / Linux
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+검증에 쓴 버전을 그대로 설치하려면 `requirements.txt` 대신 `skill/brir-modifier/requirements-lock.txt`를 지정하세요. 낮은 Python 버전에서 설치가 안 되면 `requirements.txt`를 쓰세요.
+
+## CLI 사용
+
+저장소 루트에서 실행합니다. 아래는 Windows의 루트 `.venv` 기준입니다. macOS / Linux에서는 `.venv/bin/python`을, 시스템 Python에 패키지를 설치했다면 `python`을 쓰세요.
 
 ### 1. 입력 진단
 
-```bash
-python scripts/modify_brir.py <입력.wav> --inspect
+```powershell
+.\.venv\Scripts\python skill/brir-modifier/scripts/modify_brir.py <입력.wav> --inspect
 ```
 
 `layout`의 트랙 매핑이 맞는지, `track_swap_violations`가 비었는지, `early`의 방식(`shift`/`ceil`/`synthetic`)을 확인합니다. 파일은 만들지 않습니다.
 
 ### 2. 변환
 
-```bash
+```powershell
 # 표준 32ch / 7.1 16ch, HeSuVi(Impulcifer) 14ch / 30ch: 자동 인식
-python scripts/modify_brir.py <입력.wav> <출력.wav>
+.\.venv\Scripts\python skill/brir-modifier/scripts/modify_brir.py <입력.wav> <출력.wav>
 
 # 5.1 (12트랙)
-python scripts/modify_brir.py <입력.wav> <출력.wav> --layout 5.1-12ch
+.\.venv\Scripts\python skill/brir-modifier/scripts/modify_brir.py <입력.wav> <출력.wav> --layout 5.1-12ch
 
 # 스테레오 스피커 2개 (4트랙)
-python scripts/modify_brir.py <입력.wav> <출력.wav> --layout stereo-4ch
+.\.venv\Scripts\python skill/brir-modifier/scripts/modify_brir.py <입력.wav> <출력.wav> --layout stereo-4ch
 
 # 스피커별 WAV 폴더 (FL.wav 또는 FL-left.wav + FL-right.wav)
-python scripts/modify_brir.py <입력_폴더> <출력.wav>
+.\.venv\Scripts\python skill/brir-modifier/scripts/modify_brir.py <입력_폴더> <출력.wav>
 
 # 커스텀 배치
-python scripts/modify_brir.py <입력.wav> <출력.wav> --layout <배치.json>
+.\.venv\Scripts\python skill/brir-modifier/scripts/modify_brir.py <입력.wav> <출력.wav> --layout <배치.json>
 ```
 
 트랙 순서는 [layouts.md](skill/brir-modifier/references/layouts.md)를 보세요. 특히 HeSuVi는 오른쪽 스피커의 귀 순서가 반대이고, `12/24/28` 트랙은 프로그램마다 해석이 다릅니다.
@@ -132,7 +129,7 @@ python scripts/modify_brir.py <입력.wav> <출력.wav> --layout <배치.json>
 
 ## AI 에이전트 스킬로 설치
 
-**`skill/brir-modifier` 폴더 하나만** 복사하면 코드, `SKILL.md`, 문서, `requirements.txt`, `requirements-lock.txt`가 모두 포함됩니다. `.venv`는 복사하지 말고 새 위치에서 만드세요.
+**`skill/brir-modifier` 폴더 하나만** 복사하면 코드, `SKILL.md`, 문서, `requirements.txt`, `requirements-lock.txt`가 모두 포함됩니다. `.venv`는 복사하지 말고 새 위치에서 만드세요. 이 저장소에서 루트 `.venv`를 쓰면 스킬 폴더에 `.venv`가 섞이지 않아 그대로 복사할 수 있습니다.
 
 | 에이전트 | 위치 |
 | --- | --- |
@@ -144,7 +141,7 @@ python scripts/modify_brir.py <입력.wav> <출력.wav> --layout <배치.json>
 
 ## 테스트
 
-저장소 루트에서 실행합니다.
+저장소 루트에서 실행합니다. 루트 `.venv`에 설치했다면 `python` 대신 `.\.venv\Scripts\python`(macOS / Linux: `.venv/bin/python`)을 쓰세요.
 
 ```bash
 # 범용 테스트: 합성 입력 9개 실행, 1번 기준 파일 테스트는 건너뜀

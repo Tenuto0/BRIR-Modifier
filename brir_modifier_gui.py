@@ -33,10 +33,11 @@ def missing_packages():
 
 
 def venv_python():
-    for parts in (("Scripts", "python.exe"), ("bin", "python")):
-        candidate = SKILL_DIR.joinpath(".venv", *parts)
-        if candidate.is_file():
-            return candidate
+    for base in (ROOT, SKILL_DIR):
+        for parts in (("Scripts", "python.exe"), ("bin", "python")):
+            candidate = base.joinpath(".venv", *parts)
+            if candidate.is_file():
+                return candidate
     return None
 
 
@@ -96,7 +97,7 @@ def main(argv=None):
             return relaunch(python)
         print(f"필요한 패키지가 없습니다: {', '.join(missing)}\n"
               "다음 명령으로 직접 설치한 뒤 다시 실행하세요:\n"
-              "  python -m pip install -r skill/brir-modifier/requirements.txt", file=sys.stderr)
+              "  python -m pip install -r requirements.txt", file=sys.stderr)
         return 1
 
     sys.path.insert(0, str(ROOT))
