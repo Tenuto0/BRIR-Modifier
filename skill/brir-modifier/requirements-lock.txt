@@ -1,0 +1,4 @@
+# Python 3.13.0 기준 A단계 비트 일치(np.array_equal=True) 통과 버전
+numpy==2.5.3
+scipy==1.18.1
+soundfile==0.14.0

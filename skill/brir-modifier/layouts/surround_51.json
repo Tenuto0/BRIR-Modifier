@@ -1,0 +1,12 @@
+{
+  "name": "5.1-12ch",
+  "n_channels": 12,
+  "speakers": [
+    {"name": "FL", "left": 0, "right": 1},
+    {"name": "FR", "left": 2, "right": 3},
+    {"name": "FC", "left": 4, "right": 5},
+    {"name": "LFE", "left": 6, "right": 7},
+    {"name": "SL", "left": 8, "right": 9},
+    {"name": "SR", "left": 10, "right": 11}
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "name": "omniphony-32ch",
+  "n_channels": 32,
+  "standard_omniphony": true,
+  "speakers": [
+    {"name": "FL", "left": 0, "right": 1, "az": -30, "el": 0, "role": "front"},
+    {"name": "FR", "left": 2, "right": 3, "az": 30, "el": 0, "role": "front"},
+    {"name": "FC", "left": 4, "right": 5, "az": 0, "el": 0, "role": "center"},
+    {"name": "LFE", "left": 6, "right": 7, "az": 0, "el": 0, "role": "lfe"},
+    {"name": "BL", "left": 8, "right": 9, "az": -135, "el": 0, "role": "side_rear"},
+    {"name": "BR", "left": 10, "right": 11, "az": 135, "el": 0, "role": "side_rear"},
+    {"name": "SL", "left": 12, "right": 13, "az": -90, "el": 0, "role": "side_rear"},
+    {"name": "SR", "left": 14, "right": 15, "az": 90, "el": 0, "role": "side_rear"},
+    {"name": "WL", "left": 16, "right": 17, "az": -60, "el": 0, "role": "side_rear"},
+    {"name": "WR", "left": 18, "right": 19, "az": 60, "el": 0, "role": "side_rear"},
+    {"name": "TFL", "left": 20, "right": 21, "az": -45, "el": 45, "role": "ceiling"},
+    {"name": "TFR", "left": 22, "right": 23, "az": 45, "el": 45, "role": "ceiling"},
+    {"name": "TSL", "left": 24, "right": 25, "az": -90, "el": 45, "role": "ceiling"},
+    {"name": "TSR", "left": 26, "right": 27, "az": 90, "el": 45, "role": "ceiling"},
+    {"name": "TBL", "left": 28, "right": 29, "az": -135, "el": 45, "role": "ceiling"},
+    {"name": "TBR", "left": 30, "right": 31, "az": 135, "el": 45, "role": "ceiling"}
+  ]
+}

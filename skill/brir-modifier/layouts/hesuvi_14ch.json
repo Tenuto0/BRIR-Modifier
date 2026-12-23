@@ -1,0 +1,13 @@
+{
+  "name": "hesuvi-14ch",
+  "n_channels": 14,
+  "speakers": [
+    {"name": "FL", "left": 0, "right": 1},
+    {"name": "SL", "left": 2, "right": 3},
+    {"name": "BL", "left": 4, "right": 5},
+    {"name": "FC", "left": 6, "right": 13},
+    {"name": "FR", "left": 8, "right": 7},
+    {"name": "SR", "left": 10, "right": 9},
+    {"name": "BR", "left": 12, "right": 11}
+  ]
+}

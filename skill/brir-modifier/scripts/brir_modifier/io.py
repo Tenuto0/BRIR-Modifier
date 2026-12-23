@@ -1,0 +1,299 @@
+"""입력 로드, 잡음 바닥 측정, 48kHz/t0=1149/N=98646 정규화와 역정규화, 출력 저장."""
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+from scipy.signal import butter, resample_poly, sosfiltfilt
+
+from . import layouts
+
+FS_CORE, N_CORE, T0_CORE = 48000, 98646, 1149
+
+
+@dataclass
+class LoadedInput:
+    x: np.ndarray  # (N, C) float64
+    fs: int
+    layout: layouts.LayoutSpec
+    name: str  # basename만 보관한다
+    sha256: str
+    file_format: str = "WAV"
+
+
+@dataclass
+class NormMeta:
+    fs_in: int
+    n_in: int
+    min_t0_in: int
+    is_exact_canonical: bool
+    head_shift: int = 0
+    pre_pad: int = 0
+    tail_cut_20_120_db: float | None = None
+    head_trimmed_energy_db: float | None = None
+    pre_pad_trimmed_energy_db: float | None = None
+    kept_pre_ms: float = 0.0
+    advisories: list = field(default_factory=list)
+
+
+def _ms(v, fs):
+    return int(round(v * fs / 1000))
+
+
+def _onset(ir):
+    p = np.abs(ir)
+    return int(np.argmax(p >= p.max() * 0.1))
+
+
+def speaker_t0(x, sp):
+    return min(_onset(x[:, sp.left_idx]), _onset(x[:, sp.right_idx]))
+
+
+def _db(p):
+    return float(10 * np.log10(max(float(p), 1e-30)))
+
+
+def _sha256(paths):
+    h = hashlib.sha256()
+    for path in paths:
+        with open(path, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+    return h.hexdigest()
+
+
+def check_not_sweep(x, fs, name):
+    """임펄스 응답이 아닌 녹음(스윕 등)을 거부한다."""
+    duration = len(x) / fs
+    if duration > 10.0:
+        raise ValueError(f"{name}: 길이 {duration:.1f}s는 임펄스 응답이 아닙니다(10s 초과). 디컨볼루션한 IR을 넣으세요")
+    if duration <= 2.0:
+        return
+    block = max(_ms(100, fs), 1)
+    n = len(x) // block
+    e = np.array([np.mean(x[i * block:(i + 1) * block] ** 2) for i in range(n)])
+    tail = float(np.mean(e[-max(n // 10, 1):]))
+    if duration > 5.0 and _db(tail / max(float(e.max()), 1e-30)) >= -15.0:
+        raise ValueError(f"{name}: 끝부분 에너지가 커서 스윕 녹음 또는 IR이 아닌 신호로 보입니다")
+    if tail > float(np.mean(e)):
+        raise ValueError(f"{name}: 끝부분이 전체 평균보다 커서 임펄스 응답 형태가 아닙니다")
+
+
+def _read(path):
+    x, fs = sf.read(str(path), dtype="float64", always_2d=True)
+    if not len(x) or not np.isfinite(x).all():
+        raise ValueError(f"{Path(path).name}: 빈 파일이거나 NaN/Inf가 있습니다")
+    return x, int(fs)
+
+
+def _load_folder(folder, layout_arg):
+    files = sorted((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".wav"),
+                   key=lambda p: p.name.lower())
+    if not files:
+        raise ValueError(f"{folder.name}: WAV 파일이 없습니다")
+    base = None
+    sidecar = folder / "channels.txt"
+    if layout_arg != "auto":
+        base = layouts.resolve_layout(None, layout_arg)
+    elif sidecar.is_file():
+        base = layouts.parse_channels_sidecar(sidecar)
+    known = {n.upper(): n for n in layouts.DEFAULT_DIRS}
+    if base is not None:
+        known.update({s.name.upper(): s.name for s in base.speakers})
+
+    ears, fs0 = {}, None
+    for path in files:
+        m = re.match(r"^(.+?)(?:[-_ ](left|right|l|r))?$", path.stem, re.IGNORECASE)
+        name = known.get(m.group(1).upper())
+        if name is None:
+            raise ValueError(f"{path.name}: 스피커 이름을 알 수 없습니다(--layout <json>으로 지정 가능)")
+        x, fs = _read(path)
+        if fs0 is None:
+            fs0 = fs
+        elif fs != fs0:
+            raise ValueError(f"{path.name}: 샘플레이트가 다른 파일과 다릅니다")
+        check_not_sweep(x, fs, path.name)
+        slot = ears.setdefault(name, {})
+        if m.group(2) is None:
+            if x.shape[1] != 2:
+                raise ValueError(f"{path.name}: 좌우 표시가 없는 파일은 스테레오여야 합니다")
+            new = {"l": x[:, 0], "r": x[:, 1]}
+        else:
+            if x.shape[1] != 1:
+                raise ValueError(f"{path.name}: 좌우 표시가 있는 파일은 모노여야 합니다")
+            new = {m.group(2)[0].lower(): x[:, 0]}
+        if set(new) & set(slot):
+            raise ValueError(f"{path.name}: {name}의 트랙이 중복됩니다")
+        slot.update(new)
+    for name, slot in ears.items():
+        if set(slot) != {"l", "r"}:
+            raise ValueError(f"{name}: left/right 쌍이 모두 필요합니다")
+
+    if base is None:
+        order = sorted(ears, key=lambda n: (layouts.canonical_seed_id(n), n))
+        base = layouts.make_layout("folder", 2 * len(order),
+                                   [layouts.make_speaker(n, 2 * i, 2 * i + 1) for i, n in enumerate(order)])
+    extra = set(ears) - {s.name for s in base.speakers}
+    if extra:
+        raise ValueError(f"레이아웃 {base.name}에 없는 스피커 파일이 있습니다: {sorted(extra)}")
+    length = max(len(v) for slot in ears.values() for v in slot.values())
+    out = np.zeros((length, base.n_channels))
+    for sp in base.speakers:
+        if sp.name in ears:
+            for key, col in (("l", sp.left_idx), ("r", sp.right_idx)):
+                v = ears[sp.name][key]
+                out[:len(v), col] = v
+    return LoadedInput(out, fs0, base, folder.name, _sha256(files))
+
+
+def load_input(path, layout_arg="auto"):
+    """다채널 WAV 1개 또는 스피커별 WAV 폴더를 읽는다."""
+    path = Path(path)
+    if path.is_dir():
+        return _load_folder(path.resolve(), layout_arg)
+    if not path.is_file():
+        raise ValueError(f"입력이 없습니다: {path}")
+    info = sf.info(str(path))
+    x, fs = _read(path)
+    check_not_sweep(x, fs, path.name)
+    sidecar = None
+    for candidate in (Path(f"{path}.channels.txt"), path.with_suffix(".channels.txt")):
+        if candidate.is_file():
+            sidecar = candidate
+            break
+    layout = layouts.resolve_layout(x.shape[1], layout_arg, sidecar)
+    fmt = info.format if info.format in ("WAV", "WAVEX", "RF64") else "WAV"
+    return LoadedInput(x, fs, layout, path.name, _sha256([path]), fmt)
+
+
+def estimate_noise_floor(x_orig, fs_in, active_speakers, t0s_orig):
+    """패딩과 리샘플 전 원본에서 500Hz~2kHz 잡음 바닥을 잰다. 평평하지 않으면 unknown."""
+    sos = butter(4, [500, 2000], "bandpass", fs=fs_in, output="sos")
+    channels = {}
+    for sp in active_speakers:
+        pair = np.stack([x_orig[:, sp.left_idx], x_orig[:, sp.right_idx]], 1)
+        nonzero = np.nonzero(np.any(pair != 0, axis=1))[0]
+        valid_end = int(nonzero[-1]) + 1
+        t0 = t0s_orig[sp.name]
+        start = t0 + _ms(50, fs_in)
+        w = _ms(25, fs_in)
+        if valid_end - 2 * w < start:
+            w = int((valid_end - start) * 0.2) // 2
+        entry = {"noise_floor_density_per_ms": None, "rel_direct_per_ms": None}
+        channels[sp.name] = entry
+        if w < _ms(10, fs_in):
+            continue
+        f = sosfiltfilt(sos, pair[:valid_end], axis=0)
+        e1 = float(np.sum(f[valid_end - 2 * w:valid_end - w] ** 2) / 2)
+        e2 = float(np.sum(f[valid_end - w:valid_end] ** 2) / 2)
+        if e1 <= 0 or e2 <= 0 or abs(10 * np.log10(e1 / e2)) > 1.0:
+            continue
+        density = (e1 + e2) / 2 / (w * 1000 / fs_in)
+        direct = float(np.sum(f[:t0 + _ms(5, fs_in)] ** 2) / 2)
+        entry["noise_floor_density_per_ms"] = density
+        entry["rel_direct_per_ms"] = density / max(direct, 1e-30)
+    known = sum(v["rel_direct_per_ms"] is not None for v in channels.values())
+    status = "known" if channels and known == len(channels) else "partial" if known else "unknown"
+    return {"status": status, "channels": channels}
+
+
+def normalize_to_core(x_in, fs_in, layout, active_speakers):
+    """(N_in, C)를 48kHz, min t0 = 1149, 길이 98646으로 만든다. 반환: (x_core, NormMeta)."""
+    if not active_speakers:
+        raise ValueError("신호가 있는 방향 채널이 없습니다")
+    min_t0_in = min(speaker_t0(x_in, sp) for sp in active_speakers)
+    if fs_in == FS_CORE and len(x_in) == N_CORE and min_t0_in == T0_CORE:
+        return x_in, NormMeta(fs_in, len(x_in), min_t0_in, True)
+
+    meta = NormMeta(fs_in, len(x_in), min_t0_in, False)
+    if fs_in != FS_CORE:
+        work = x_in
+        if min_t0_in < _ms(20, fs_in):
+            meta.pre_pad = _ms(30, fs_in)
+            work = np.vstack([np.zeros((meta.pre_pad, x_in.shape[1])), x_in])
+        g = math.gcd(FS_CORE, fs_in)
+        up, down = FS_CORE // g, fs_in // g
+        x48 = resample_poly(work, up, down, axis=0) * (down / up)  # 컨볼루션 이득 보존
+    else:
+        x48 = x_in.copy()
+
+    cols = [i for sp in active_speakers for i in (sp.left_idx, sp.right_idx)]
+    min_t0 = min(speaker_t0(x48, sp) for sp in active_speakers)
+    meta.head_shift = T0_CORE - min_t0
+    if meta.head_shift > 0:
+        x48 = np.vstack([np.zeros((meta.head_shift, x48.shape[1])), x48])
+    elif meta.head_shift < 0:
+        cut = -meta.head_shift
+        rel = _db(np.sum(x48[:cut, cols] ** 2)
+                  / max(np.sum(x48[min_t0:min_t0 + _ms(5, FS_CORE), cols] ** 2), 1e-30))
+        if rel > -80:
+            meta.advisories.append(f"앞부분 절단 구간의 에너지가 직접음 대비 {rel:.1f} dB입니다")
+        x48 = x48[cut:]
+
+    if len(x48) > N_CORE:
+        sos = butter(4, [20, 120], "bandpass", fs=FS_CORE, output="sos")
+        low = sosfiltfilt(sos, x48, axis=0)
+        total = float(np.sum(low ** 2))
+        if total > 0:
+            meta.tail_cut_20_120_db = _db(np.sum(low[N_CORE:] ** 2) / total)
+            if meta.tail_cut_20_120_db > -30:
+                meta.advisories.append(
+                    f"길이 절단으로 버린 20~120Hz 에너지가 {meta.tail_cut_20_120_db:.1f} dB입니다")
+        x48 = x48[:N_CORE]
+    elif len(x48) < N_CORE:
+        x48 = np.vstack([x48, np.zeros((N_CORE - len(x48), x48.shape[1]))])
+    return np.ascontiguousarray(x48), meta
+
+
+def _trim_front(y, n, direct_end, fs):
+    """앞 n샘플 제거. 제거분이 직접음 대비 -60dB를 넘으면 최대 5ms를 남긴다."""
+    direct = float(np.sum(y[n:direct_end] ** 2))
+    rel = _db(np.sum(y[:n] ** 2) / max(direct, 1e-30))
+    keep = min(_ms(5, fs), n) if rel > -60 else 0
+    return y[n - keep:], rel, keep
+
+
+def denormalize_from_core(y_48, norm_meta, head_mode="trim"):
+    """코어 출력을 입력의 시간축과 샘플레이트로 되돌린다."""
+    if head_mode not in ("trim", "full"):
+        raise ValueError(f"head_mode는 trim 또는 full이어야 합니다: {head_mode}")
+    if norm_meta.is_exact_canonical:
+        return y_48
+    m = norm_meta
+    fs_in = m.fs_in
+    y = y_48
+    kept_ms = 0.0
+    if head_mode == "trim":
+        if m.head_shift > 0:
+            y, m.head_trimmed_energy_db, keep = _trim_front(y, m.head_shift, T0_CORE + _ms(5, FS_CORE), FS_CORE)
+            kept_ms += keep * 1000 / FS_CORE
+        elif m.head_shift < 0:
+            y = np.vstack([np.zeros((-m.head_shift, y.shape[1])), y])
+    if fs_in != FS_CORE:
+        g = math.gcd(FS_CORE, fs_in)
+        up, down = FS_CORE // g, fs_in // g
+        y = resample_poly(y, down, up, axis=0) * (up / down)
+        if head_mode == "trim" and m.pre_pad:
+            end = m.pre_pad + m.min_t0_in + _ms(5, fs_in)
+            y, m.pre_pad_trimmed_energy_db, keep = _trim_front(y, m.pre_pad, end, fs_in)
+            kept_ms += keep * 1000 / fs_in
+    m.kept_pre_ms = kept_ms
+    return y
+
+
+def save_wav(path, y, fs, subtype="FLOAT", file_format="WAV"):
+    data = y.astype(np.float32) if subtype == "FLOAT" else y
+    sf.write(str(path), data, fs, subtype=subtype, format=file_format)
+
+
+def save_output(path, y, fs, layout, file_format="WAV"):
+    """WAV를 쓰고, 비표준 레이아웃이면 <output>.channels.txt도 쓴다."""
+    save_wav(path, y, fs, "FLOAT", file_format)
+    if not layout.is_standard_omniphony:
+        layouts.write_channels_sidecar(f"{os.fspath(path)}.channels.txt", layout)
