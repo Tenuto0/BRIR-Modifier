@@ -37,6 +37,29 @@ python -m pip install -r requirements.txt
 
 검증에 쓴 버전을 그대로 설치하려면 `requirements-lock.txt`를 쓰세요. 낮은 Python 버전에서 설치가 안 되면 `requirements.txt`를 쓰세요.
 
+## GUI 앱 실행
+
+**저장소 루트**에서 실행합니다(아래 "빠른 시작"의 CLI 명령은 `skill/brir-modifier` 기준).
+
+```bash
+python -B brir_modifier_gui.py
+```
+
+`127.0.0.1`에만 열리는 로컬 웹 화면이며, Chrome/Edge가 있으면 독립 창으로, 없으면 기본 브라우저로 엽니다. 콘솔에 출력되는 `URL:`에는 세션 토큰이 들어 있습니다.
+
+| 옵션 | 설명 |
+| --- | --- |
+| `--no-browser` | 브라우저를 자동으로 열지 않음(창을 닫아도 자동 종료하지 않음) |
+| `--port <번호>` | 포트 지정(기본: 빈 포트 자동 할당) |
+
+- 입력 파일/폴더 선택과 자동 진단
+- 슬라이더 5종과 설계 목표 곡선 실시간 미리보기
+- 설정 JSON 불러오기/저장
+- 진행 단계, 로그, 취소
+- 결과 리포트 요약과 권장 게인(`raw_convolver_gain_db`) 복사
+
+추가로 설치할 패키지는 없습니다(표준 라이브러리 + 기존 `requirements.txt`). 필요한 패키지가 없으면 `skill/brir-modifier/.venv`의 Python으로 다시 실행합니다. 네이티브 파일 대화상자는 `tkinter`를 사용하며, 없으면 경로를 직접 입력하세요. macOS/Linux에서의 GUI 실행은 **미확인**입니다.
+
 ## 빠른 시작
 
 ### 1. 입력 진단
@@ -129,6 +152,9 @@ python -B tests/test_universal.py
 
 # 기준 결과 재현 (외부 기준 파일 필요)
 python -B tests/test_repro.py <입력.wav> <기대출력.wav> [리포트.json]
+
+# GUI 서버 테스트: 합성 입력, 보안/미리보기/종료 코드/취소/CLI 일치
+python -B tests/test_gui.py
 ```
 
 - 외부 기준 파일이 있으면 환경 변수 `BRIR_REF_INPUT`에 입력 WAV 경로를 지정해 1번 테스트까지 실행합니다.

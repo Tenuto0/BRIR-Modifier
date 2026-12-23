@@ -1,0 +1,563 @@
+"""로컬 웹 GUI(gui 패키지) 자동 테스트.
+
+사용: python -B tests/test_gui.py [테스트 이름 일부 ...]
+입력은 모두 여기에서 합성하고 임시 폴더에만 쓴다. 하나라도 실패하면 exit 1.
+"""
+import contextlib
+import dataclasses
+import hashlib
+import http.client
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+
+sys.dont_write_bytecode = True
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+
+import numpy as np  # noqa: E402
+
+from gui import jobs as gui_jobs  # noqa: E402
+from gui.server import create_server  # noqa: E402
+from brir_modifier import core  # noqa: E402
+from test_universal import LAYOUT_51, check, make_brir, write_wav  # noqa: E402
+
+QUICK = {"seed_pool": 4, "early_ap_seed_pool": 3, "early_control_count": 20, "workers": 1}
+FINISHED = ("done", "failed", "cancelled")
+EXTRAS = ("", ".report.json", ".channels.txt")
+CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'"
+
+# 실제 CLI 대신 끼워 넣는 자식. 동작은 입력 파일의 내용으로 고른다.
+FAKE_CLI = r'''
+import json
+import sys
+import wave
+
+args = sys.argv[1:]
+if "--inspect" in args:
+    print(json.dumps({"track_swap_violations": []}))
+    sys.exit(0)
+with open(args[0], encoding="utf-8") as fh:
+    mode = fh.read()
+out, report = args[1], args[args.index("--report") + 1]
+if mode == "exit1":
+    print("오류: 모사한 실패", file=sys.stderr)
+    sys.exit(1)
+if mode == "usage_error":
+    print("usage: fake: error: unrecognized arguments", file=sys.stderr)
+    sys.exit(2)
+with wave.open(out, "wb") as fh:
+    fh.setnchannels(2)
+    fh.setsampwidth(2)
+    fh.setframerate(48000)
+    fh.writeframes(bytes(64))
+if mode == "wav_only":
+    sys.exit(2)
+if mode == "bad_report":
+    with open(report, "w", encoding="utf-8") as fh:
+        fh.write('{"checks": ')
+    sys.exit(0)
+with open(out + ".channels.txt", "w", encoding="utf-8") as fh:
+    fh.write("FL-left\nFL-right\n")
+with open(report, "w", encoding="utf-8") as fh:
+    json.dump({"checks": {"invariant": {"format": True}, "target": {"seg_20_50": False}, "advisory": {}},
+               "recommended_gain": {"raw_convolver_gain_db": -1.25}, "early_modes": {}, "advisories": []}, fh)
+sys.exit(2)
+'''
+
+
+# ---------------------------------------------------------------- 도우미
+class Client:
+    def __init__(self, port, token):
+        self.port, self.token = port, token
+
+    def raw(self, method, path, body=None, headers=None):
+        """headers의 값이 None이면 그 헤더를 보내지 않는다. 반환: (상태, 헤더, 본문)."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=120)
+        try:
+            conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+            merged = {"Host": f"127.0.0.1:{self.port}", "X-BRIR-Token": self.token}
+            if body is not None:
+                merged.update({"Content-Type": "application/json", "Content-Length": str(len(body))})
+            merged.update(headers or {})
+            for name, value in merged.items():
+                if value is not None:
+                    conn.putheader(name, value)
+            conn.endheaders(body)
+            response = conn.getresponse()
+            return response.status, {k.lower(): v for k, v in response.getheaders()}, response.read()
+        finally:
+            conn.close()
+
+    def get(self, path, expect=200):
+        status, _, body = self.raw("GET", path)
+        check(status == expect, f"GET {path}: {status} {body[:300]!r}")
+        return json.loads(body)
+
+    def post(self, path, data, expect=200):
+        status, _, body = self.raw("POST", path, json.dumps(data).encode("utf-8"))
+        check(status == expect, f"POST {path}: {status} {body.decode('utf-8', 'replace')[:300]}")
+        return json.loads(body)
+
+
+@contextlib.contextmanager
+def running_server():
+    server = create_server(0, no_browser=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        yield server, Client(server.server_port, server.token)
+    finally:
+        server.close()
+        thread.join(10)
+
+
+@contextlib.contextmanager
+def patched(owner, name, value):
+    original = getattr(owner, name)
+    setattr(owner, name, value)
+    try:
+        yield original
+    finally:
+        setattr(owner, name, original)
+
+
+@contextlib.contextmanager
+def fake_cli(folder):
+    path = os.path.join(folder, "fake_cli.py")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(FAKE_CLI)
+    with patched(gui_jobs, "CLI", path):
+        yield
+
+
+@contextlib.contextmanager
+def redirected_temp(folder):
+    """서버와 자식의 임시 폴더를 folder 안으로 돌려 정리 여부를 확인할 수 있게 한다."""
+    names = ("TMP", "TEMP", "TMPDIR")
+    saved, saved_dir = {k: os.environ.get(k) for k in names}, tempfile.tempdir
+    os.environ.update(dict.fromkeys(names, folder))
+    tempfile.tempdir = folder
+    try:
+        yield
+    finally:
+        tempfile.tempdir = saved_dir
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def wait_for(probe, timeout, what, interval=0.1):
+    deadline = time.monotonic() + timeout
+    while True:
+        value = probe()
+        if value:
+            return value
+        check(time.monotonic() < deadline, f"시간 초과({timeout}s): {what}")
+        time.sleep(interval)
+
+
+def inspect(client, input_path, config, layout="auto"):
+    reply = client.post("/api/inspect", {"input_path": input_path, "layout": layout, "early_mode": "auto",
+                                         "config": config})
+
+    def finished():
+        record = client.get("/api/state")["inspect"]
+        check(record["id"] == reply["inspect_id"], "다른 진단으로 바뀜")
+        return record if record["status"] != "running" else None
+
+    record = wait_for(finished, 180, "진단")
+    check(record["status"] == "done", f"진단 실패: {record['error']}")
+    return reply["inspect_id"]
+
+
+def run_body(input_path, output_path, inspect_id, config, layout="auto"):
+    return {"input_path": input_path, "output_path": output_path, "layout": layout, "early_mode": "auto",
+            "head": "trim", "config": config, "inspect_id": inspect_id, "ignore_polarity_check": False}
+
+
+def wait_run(client, timeout):
+    def finished():
+        state = client.get("/api/state")
+        return state if state["status"] in FINISHED else None
+
+    return wait_for(finished, timeout, "변환", 0.2)
+
+
+def leftovers(output_path):
+    return [extra or ".wav" for extra in EXTRAS if os.path.exists(output_path + extra)]
+
+
+def write_text(path, text):
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def read_bytes(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def without_peak_time(data):
+    """libsndfile이 float WAV의 PEAK 청크에 쓰는 생성 시각(4바이트)만 0으로 바꾼다."""
+    buf = bytearray(data)
+    if buf[:4] in (b"RIFF", b"RF64") and buf[8:12] == b"WAVE":
+        pos = 12
+        while pos + 8 <= len(buf) and buf[pos:pos + 4] != b"data":
+            size = struct.unpack_from("<I", buf, pos + 4)[0]
+            if buf[pos:pos + 4] == b"PEAK":
+                buf[pos + 12:pos + 16] = bytes(4)
+            pos += 8 + size + (size & 1)
+    return bytes(buf)
+
+
+def process_table():
+    """{pid: (부모 pid, 명령행)}."""
+    if os.name == "nt":
+        powershell = os.path.join(os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0",
+                                  "powershell.exe")
+        script = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process | "
+                  "Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress")
+        out = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=True).stdout
+        return {r["ProcessId"]: (r["ParentProcessId"], r["CommandLine"] or "")
+                for r in json.loads(out.decode("utf-8-sig", "replace"))}
+    out = subprocess.run(["ps", "-eo", "pid=,ppid=,args="], capture_output=True, timeout=60, check=True).stdout
+    rows = (line.split(None, 2) for line in out.decode("utf-8", "replace").splitlines())
+    return {int(r[0]): (int(r[1]), r[2] if len(r) > 2 else "") for r in rows if len(r) >= 2}
+
+
+def descendants(table, root):
+    found, frontier = set(), [root]
+    while frontier:
+        parent = frontier.pop()
+        for pid, (ppid, _) in table.items():
+            if ppid == parent and pid not in found:
+                found.add(pid)
+                frontier.append(pid)
+    return found
+
+
+# ---------------------------------------------------------------- 테스트
+def _check_entry_point():
+    """진입점을 실제로 띄워 URL 출력, --no-browser, /api/quit 종료 코드를 확인한다."""
+    proc = subprocess.Popen(
+        [sys.executable, "-B", os.path.join(ROOT, "brir_modifier_gui.py"), "--no-browser", "--port", "0"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=gui_jobs.child_env(),
+        **gui_jobs.group_kwargs())
+    try:
+        lines = []
+        reader = threading.Thread(target=lambda: lines.append(proc.stdout.readline()), daemon=True)
+        reader.start()
+        reader.join(60)
+        line = lines[0].decode("utf-8", "replace").strip() if lines else ""
+        match = re.fullmatch(r"URL: http://127\.0\.0\.1:(\d+)/#(\S+)", line)
+        check(match, f"URL 출력 형식이 다름: {line!r}")
+        client = Client(int(match.group(1)), match.group(2))
+        check(client.get("/api/bootstrap")["app_mode"] == {"no_browser": True}, "no_browser가 아님")
+        client.post("/api/quit", {})
+        check(proc.wait(30) == 0, f"종료 코드 {proc.returncode}")
+    finally:
+        gui_jobs.kill_tree(proc)
+        proc.wait(30)
+        proc.stdout.close()
+
+
+def test_security_and_mime():
+    def headers_ok(headers, label):
+        check(headers.get("x-content-type-options") == "nosniff", f"{label}: nosniff 없음")
+        check(headers.get("cache-control") == "no-store", f"{label}: no-store 없음")
+        check(headers.get("content-security-policy") == CSP, f"{label}: CSP가 다름")
+        check(not any(k.startswith("access-control-") for k in headers), f"{label}: CORS 헤더가 있음")
+
+    with running_server() as (server, client):
+        for path, mime in (("/", "text/html"), ("/app.css", "text/css"), ("/app.js", "text/javascript")):
+            status, headers, body = client.raw("GET", path, headers={"X-BRIR-Token": None})
+            check(status == 200 and body, f"{path}: {status}")
+            check(headers.get("content-type") == f"{mime}; charset=utf-8", f"{path}: {headers.get('content-type')}")
+            headers_ok(headers, path)
+
+        for path in ("/nope", "/../README.md", "/%2e%2e/README.md", "/gui/server.py", "/web/app.js"):
+            status, headers, body = client.raw("GET", path)
+            check(status in (403, 404), f"{path}: {status}")
+            check(b"BRIR Modifier\n" not in body and b"def create_server" not in body, f"{path}: 파일 내용 노출")
+            headers_ok(headers, path)
+
+        status, headers, _ = client.raw("GET", "/api/bootstrap")
+        check(status == 200, f"정상 요청 거부: {status}")
+        headers_ok(headers, "/api/bootstrap")
+        origin = f"http://127.0.0.1:{server.server_port}"
+        check(client.raw("GET", "/api/bootstrap", headers={"Origin": origin})[0] == 200, "정상 Origin 거부")
+        bad = {
+            "토큰 누락": {"X-BRIR-Token": None},
+            "토큰 오류": {"X-BRIR-Token": "wrong"},
+            "Host 오류": {"Host": f"localhost:{server.server_port}"},
+            "Origin 오류": {"Origin": "http://example.invalid"},
+        }
+        for label, override in bad.items():
+            for method, path, body in (("GET", "/api/bootstrap", None), ("GET", "/api/state", None),
+                                       ("POST", "/api/preview", b"{}")):
+                status, headers, _ = client.raw(method, path, body, override)
+                check(status == 403, f"{label} {method} {path}: {status}")
+                headers_ok(headers, label)
+
+        big = json.dumps({"config": {}, "pad": "x" * (70 * 1024)}).encode("utf-8")
+        status = client.raw("POST", "/api/preview", big)[0]
+        check(status in (400, 413), f"64KB 초과 본문: {status}")
+        status = client.raw("POST", "/api/preview", b"{}", {"Content-Type": "text/plain"})[0]
+        check(status == 400, f"비-JSON Content-Type: {status}")
+
+    _check_entry_point()
+
+
+def test_config_defaults_and_preservation():
+    default = dataclasses.asdict(core.ShapeConfig())
+    with running_server() as (_, client):
+        boot = client.get("/api/bootstrap")
+        check(boot["defaults"] == default, f"bootstrap 기본값이 다름: {boot['defaults']}")
+        check(client.post("/api/preview", {"config": boot["defaults"]})["is_default_profile"] is True,
+              "기본 설정이 기본 프로필이 아님")
+
+        steps = {"early_db": (0.1, 1), "late_db": (0.1, 1), "low_rel_db": (0.1, 1), "plateau_ms": (1, 0),
+                 "decay_t": (0.01, 2)}
+        moved, restored = dict(default), dict(default)
+        for key, (step, digits) in steps.items():
+            value = default[key]
+            for _ in range(3):
+                value += step
+            moved[key] = round(value, digits)
+            for _ in range(3):
+                value -= step
+            restored[key] = round(value, digits)
+        check(client.post("/api/preview", {"config": moved})["is_default_profile"] is False,
+              "바꾼 설정이 기본 프로필로 판정됨")
+        reply = client.post("/api/preview", {"config": restored})
+        check(reply["is_default_profile"] is True, f"복원 후 기본 프로필이 아님: {restored}")
+        check(reply["normalized_config"] == default, f"복원 후 설정이 다름: {reply['normalized_config']}")
+
+        hidden = {"base_seed": 123, "seed_pool": 7, "early_ap_seed_pool": 5, "early_control_count": 33,
+                  "workers": 3}
+        got = client.post("/api/preview", {"config": hidden})["normalized_config"]
+        check(got == dict(default, **hidden), f"숨은 필드가 보존되지 않음: {got}")
+
+
+def test_preview_matches_core():
+    def expected(power):
+        return 10 * np.log10(np.maximum(power / 1000.0, 1e-12))
+
+    def indices(t_ms):
+        return np.rint(np.asarray(t_ms) * core.FS / 1000).astype(int)
+
+    other = {"early_db": -4.0, "late_db": -8.0, "low_rel_db": -9.0, "plateau_ms": 160, "decay_t": 0.9}
+    base = core.ShapeConfig()
+    base_trans = core.solve_transition(base.early_db, base.late_db, base)
+    with running_server() as (_, client):
+        timings = []
+        for values in ({}, {}, other):
+            started = time.perf_counter()
+            reply = client.post("/api/preview", {"config": values})
+            timings.append((time.perf_counter() - started) * 1000)
+
+            cfg = core.ShapeConfig(**values)
+            trans = core.solve_transition(cfg.early_db, cfg.late_db, cfg)
+            t, low_t = indices(reply["t_ms"]), indices(reply["low_t_ms"])
+            check(350 <= len(t) <= 450 and t[0] == 0 and t[-1] == core.ms(1000), f"가로축이 다름: {len(t)}")
+            check(low_t[0] == core.ms(50) and low_t[-1] == core.ms(1000), "저역 가로축이 다름")
+            pairs = (("current_db", expected(trans["P_target"][t])),
+                     ("default_db", expected(base_trans["P_target"][t])),
+                     ("low_db", expected(trans["P_late"][low_t] * core.lin(cfg.low_rel_db))))
+            for key, want in pairs:
+                got = np.asarray(reply[key])
+                check(got.shape == want.shape, f"{key} 길이가 다름")
+                error = float(np.abs(got - want).max())
+                check(error < 1e-4, f"{key} 최대 오차 {error} dB ({values})")
+    print(f"    미리보기 왕복: 첫 요청 {timings[0]:.1f} ms, 기본값 캐시 후 {timings[1]:.1f} ms, "
+          f"다른 설정 {timings[2]:.1f} ms")
+
+
+def test_exit_codes_and_corrupt_report():
+    cases = (("exit1", "failed"), ("target_miss", "done"), ("usage_error", "failed"), ("wav_only", "failed"),
+             ("bad_report", "failed"))
+    with tempfile.TemporaryDirectory() as tmp, fake_cli(tmp), running_server() as (_, client):
+        for mode, expected in cases:
+            src = os.path.join(tmp, f"{mode}.wav")
+            out = os.path.join(tmp, f"{mode}_out.wav")
+            write_text(src, mode)
+            client.post("/api/run", run_body(src, out, inspect(client, src, {}), {}))
+            state = wait_run(client, 60)
+            check(state["status"] == expected, f"{mode}: {state['status']} {state['error']}")
+            if expected == "done":
+                result = state["result"]
+                check(result["exit_code"] == 2 and result["verdict"] == "target_miss", f"{mode}: {result}")
+                check(result["failed"]["target"] == ["seg_20_50"] and result["gain_db"] == -1.25, f"{mode}: 요약")
+                check(sorted(leftovers(out)) == sorted([".wav", ".report.json", ".channels.txt"]),
+                      f"{mode}: 결과 파일 {leftovers(out)}")
+                check(state["output_path"] == out, f"{mode}: output_path {state['output_path']}")
+            else:
+                check(state["error"] and state["result"] is None, f"{mode}: 오류 정보")
+                check(not leftovers(out), f"{mode}: 실패했는데 파일이 남음 {leftovers(out)}")
+                check(state["output_path"] is None, f"{mode}: 실패인데 output_path가 있음")
+
+
+def test_exclusive_copy_no_overwrite():
+    keep = b"existing file"
+    with tempfile.TemporaryDirectory() as tmp, fake_cli(tmp), running_server() as (server, client):
+        src = os.path.join(tmp, "in.wav")
+        write_text(src, "target_miss")
+        for number, victim in enumerate(EXTRAS):
+            out = os.path.join(tmp, f"out{number}.wav")
+            inspect_id = inspect(client, src, {})
+            seen = {}
+            original = gui_jobs.copy_exclusive
+
+            def colliding(pairs, target=out + victim, copy=original, seen=seen):
+                seen["status"] = server.jobs.snapshot(0)["status"]
+                try:
+                    server.jobs.cancel()
+                    seen["cancel"] = "accepted"
+                except gui_jobs.ConflictError:
+                    seen["cancel"] = "rejected"
+                with open(target, "xb") as fh:
+                    fh.write(keep)
+                copy(pairs)
+
+            with patched(gui_jobs, "copy_exclusive", colliding):
+                client.post("/api/run", run_body(src, out, inspect_id, {}))
+                state = wait_run(client, 60)
+            label = victim or ".wav"
+            check(seen == {"status": "committing", "cancel": "rejected"}, f"{label}: {seen}")
+            check(state["status"] == "failed", f"{label}: {state['status']} {state['error']}")
+            check(read_bytes(out + victim) == keep, f"{label}: 기존 파일이 바뀜")
+            check(leftovers(out) == [label], f"{label}: 롤백되지 않음 {leftovers(out)}")
+
+
+def test_cancel_workers2_cleanup():
+    with tempfile.TemporaryDirectory() as tmp:
+        systmp, src, out = (os.path.join(tmp, n) for n in ("systmp", "in.wav", "out.wav"))
+        os.mkdir(systmp)
+        write_wav(src, make_brir(LAYOUT_51, rev_db=-3.0))
+        config = dict(QUICK, workers=2)
+        with redirected_temp(systmp), running_server() as (server, client):
+            inspect_id = inspect(client, src, config, "5.1-12ch")
+            client.post("/api/run", run_body(src, out, inspect_id, config, "5.1-12ch"))
+            proc = wait_for(lambda: server.jobs._proc, 30, "자식 시작")
+
+            def workers_ready():
+                state = client.get("/api/state")
+                check(state["status"] == "running", f"취소 전에 끝남: {state['status']} {state['error']}")
+                if not any("시드 " in line for line in state["logs"]):
+                    return None
+                table = process_table()
+                children = descendants(table, proc.pid)
+                workers = [p for p in children if os.name != "nt" or "multiprocessing" in table[p][1]]
+                return {p: table[p][1] for p in children | {proc.pid} if p in table} if len(workers) >= 2 else None
+
+            tracked = wait_for(workers_ready, 300, "워커 2개와 시드 로그", 0.3)
+            client.post("/api/cancel", {})
+            state = wait_run(client, 60)
+            check(state["status"] == "cancelled", f"{state['status']} {state['error']}")
+            check(state["output_path"] is None and state["result"] is None, "취소인데 결과가 있음")
+
+            def survivors():
+                table = process_table()
+                return sorted(
+                    p for p, (_, cmd) in table.items()
+                    if tracked.get(p) == cmd or f"parent_pid={proc.pid}," in cmd
+                    or ("modify_brir.py" in cmd and tmp in cmd))
+
+            deadline = time.monotonic() + 30
+            while (alive := survivors()) and time.monotonic() < deadline:
+                time.sleep(0.5)
+            check(not alive, f"남은 프로세스: {alive}")
+            check(not leftovers(out), f"취소 후 파일이 남음: {leftovers(out)}")
+            check(sorted(os.listdir(tmp)) == ["in.wav", "systmp"], f"출력 폴더: {os.listdir(tmp)}")
+            stale = [n for n in os.listdir(systmp) if n.startswith("brir-gui-")]
+            check(not stale, f"임시 폴더가 남음: {stale}")
+
+
+def test_gui_cli_sha256_match():
+    with tempfile.TemporaryDirectory() as tmp:
+        src, config_path, cli_out, gui_out = (
+            os.path.join(tmp, n) for n in ("in.wav", "config.json", "cli.wav", "gui.wav"))
+        write_wav(src, make_brir(LAYOUT_51, rev_db=-3.0))
+        write_text(config_path, json.dumps(QUICK))
+        done = subprocess.run(
+            [sys.executable, "-B", str(gui_jobs.CLI), src, cli_out, "--layout", "5.1-12ch", "--config", config_path],
+            stdin=subprocess.DEVNULL, capture_output=True, env=gui_jobs.child_env(), timeout=900)
+        check(done.returncode in (0, 2), f"CLI 실패 {done.returncode}: {done.stderr.decode('utf-8', 'replace')}")
+
+        with running_server() as (_, client):
+            old_id = inspect(client, src, QUICK, "5.1-12ch")
+            current_id = inspect(client, src, QUICK, "5.1-12ch")
+            body = run_body(src, gui_out, current_id, QUICK, "5.1-12ch")
+            stale = {
+                "없는 id": dict(body, inspect_id="0" * 16),
+                "이전 id": dict(body, inspect_id=old_id),
+                "early_db 불일치": dict(body, config=dict(QUICK, early_db=-4.0)),
+                "layout 불일치": dict(body, layout="auto"),
+            }
+            for label, payload in stale.items():
+                reply = client.post("/api/run", payload, expect=409)
+                check(reply["code"] == "stale_inspect", f"{label}: {reply}")
+            check(client.get("/api/state")["status"] == "idle" and not leftovers(gui_out), "거부했는데 실행됨")
+
+            client.post("/api/run", body)
+            state = wait_run(client, 900)
+        check(state["status"] == "done", f"{state['status']} {state['error']}")
+        check(state["result"]["exit_code"] == done.returncode,
+              f"종료 코드 GUI {state['result']['exit_code']} / CLI {done.returncode}")
+
+        cli, gui = read_bytes(cli_out), read_bytes(gui_out)
+        sha = lambda data: hashlib.sha256(data).hexdigest()
+        print(f"    원본 SHA-256 CLI {sha(cli)}\n    원본 SHA-256 GUI {sha(gui)}")
+        if cli != gui:
+            print("    원본 해시가 다름. PEAK 청크의 생성 시각을 제외하고 비교합니다")
+        check(sha(without_peak_time(cli)) == sha(without_peak_time(gui)), "CLI와 GUI의 출력 WAV가 다름")
+        check(state["result"]["report"]["output_sha256"] == sha(gui), "리포트 해시와 저장된 파일이 다름")
+        check(read_bytes(cli_out + ".channels.txt") == read_bytes(gui_out + ".channels.txt"), "사이드카가 다름")
+
+
+TESTS = [test_security_and_mime, test_config_defaults_and_preservation, test_preview_matches_core,
+         test_exit_codes_and_corrupt_report, test_exclusive_copy_no_overwrite, test_cancel_workers2_cleanup,
+         test_gui_cli_sha256_match]
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    chosen = [t for t in TESTS if len(sys.argv) < 2 or any(a in t.__name__ for a in sys.argv[1:])]
+    if not chosen:
+        print("해당하는 테스트가 없습니다")
+        return 1
+    rows = []
+    for test in chosen:
+        print(f"[실행] {test.__name__}", flush=True)
+        started = time.time()
+        try:
+            test()
+            status, note = "PASS", ""
+        except Exception as exc:  # 한 항목이 실패해도 나머지를 계속 실행한다
+            status, note = "FAIL", f"{type(exc).__name__}: {exc}"
+            traceback.print_exc()
+        rows.append((test.__name__, status, time.time() - started, note))
+        print(f"[{status}] {test.__name__} ({rows[-1][2]:.1f} s) {note}", flush=True)
+
+    print("\n요약")
+    for name, status, seconds, note in rows:
+        print(f"  {status}  {seconds:8.1f} s  {name}  {note}")
+    failed = sum(r[1] == "FAIL" for r in rows)
+    print(f"{len(rows) - failed}/{len(rows)} 통과, 실패 {failed}, 총 {sum(r[2] for r in rows):.0f} s")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
