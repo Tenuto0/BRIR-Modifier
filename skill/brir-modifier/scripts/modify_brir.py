@@ -38,6 +38,14 @@ def build_config(config_path=None, preset=None, **overrides):
     return core.ShapeConfig(**values)
 
 
+def _config_sets_workers(config_path):
+    if not config_path:
+        return False
+    with open(config_path, encoding="utf-8-sig") as fh:
+        values = json.load(fh)
+    return isinstance(values, dict) and "workers" in values
+
+
 def prepare(input_path, layout_arg="auto", early_mode="auto", config=None):
     """입력 로드, 진단, 정규화, 초기반사 판정. 파일은 쓰지 않는다."""
     cfg = core.ShapeConfig() if config is None else config
@@ -152,7 +160,7 @@ def parse_args(argv=None):
     p.add_argument("--early-mode", default="auto", choices=("auto", "shift", "ceil", "synthetic"))
     p.add_argument("--head", default="trim", choices=("trim", "full"))
     p.add_argument("--preset", choices=tuple(PRESET_SEED_POOL), help="생략하면 quality")
-    p.add_argument("--workers", type=int, help="후기 시드 평가 프로세스 수(기본 1)")
+    p.add_argument("--workers", type=int, help="후기 시드 평가 프로세스 수(생략 시 --config의 값, 그것도 없으면 자동: max(1, min(8, CPU//2)))")
     p.add_argument("--report", help="기본 <output>.report.json")
     p.add_argument("--ignore-polarity-check", action="store_true")
     args = p.parse_args(argv)
@@ -166,9 +174,12 @@ def main(argv=None):
         stream.reconfigure(encoding="utf-8", errors="replace")
     args = parse_args(argv)
     try:
+        workers = args.workers
+        if workers is None and not _config_sets_workers(args.config):
+            workers = core.recommended_workers()
         cfg = build_config(args.config, args.preset, early_db=args.early_db, late_db=args.late_db,
                            low_rel_db=args.low_rel_db, plateau_ms=args.plateau_ms, decay_t=args.decay_t,
-                           workers=args.workers)
+                           workers=workers)
         if args.inspect:
             prep = prepare(args.input, args.layout, args.early_mode, cfg)
             print(json.dumps(inspection(prep), ensure_ascii=False, indent=1, allow_nan=False))

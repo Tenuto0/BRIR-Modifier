@@ -108,7 +108,7 @@ E(t0+50 ms~)   = D * 10^(late_db/10)
 
 `itdg_ms`를 고정하는 이유: 20 ms 게이트가 직접음 구간, 초기반사 배치, 판정 구간의 전제라서 1차 버전에서는 바꾸면 오류를 낸다.
 
-`base_seed`(20261220), `seed_pool`(12), `early_ap_seed_pool`(12), `early_control_count`(200), `workers`(1)는 `--config` JSON으로 바꿀 수 있다. 결과는 시드 기반이라 같은 환경과 설정에서 재현되며, `workers` 수에 따라 달라지지 않는다(합성 5.1에서 확인).
+`base_seed`(20261220), `seed_pool`(12), `early_ap_seed_pool`(12), `early_control_count`(200), `workers`(라이브러리 기본 1, CLI·GUI 미지정 시 자동 `max(1, min(8, CPU//2))`)는 `--config` JSON으로 바꿀 수 있다. 결과는 시드 기반이라 같은 환경과 설정에서 재현되며, `workers` 수에 따라 달라지지 않는다(합성 5.1과 기준 9.1.4 `workers=1` vs `8`에서 `out_f64` 일치 확인).
 
 ## 검증 3분류
 

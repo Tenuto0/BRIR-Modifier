@@ -184,6 +184,7 @@ def bootstrap(no_browser):
         "layouts": [{"name": name, "n_channels": spec.n_channels, "speakers": [s.name for s in spec.speakers]}
                     for name, spec in layouts.BUILTIN_LAYOUTS.items()],
         "cpu_count": os.cpu_count() or 1,
+        "recommended_workers": core.recommended_workers(),
         "dialog_available": Dialogs.available(),
         "missing_packages": [],  # 필수 패키지가 없으면 진입점에서 이미 종료한다
         "app_mode": {"no_browser": no_browser},

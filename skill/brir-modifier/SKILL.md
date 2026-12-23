@@ -64,7 +64,7 @@ python scripts/modify_brir.py <입력> <출력.wav> [--layout <이름|json>] [--
 ```
 
 - 기존 파일은 덮어쓰지 않는다. 출력, `<출력.wav>.report.json`, `<출력.wav>.channels.txt`가 모두 없는 새 경로를 준다.
-- 기본은 `quality`, `workers=1`, `trim`. 기준 9.1.4(13채널)는 약 4분 걸렸다.
+- 기본은 `quality`, `workers`는 자동(`max(1, min(8, CPU//2))`), `trim`. 기준 9.1.4(13채널)는 `workers=8`에서 약 2분 22초(`workers=1` 약 3분 31초) 걸렸다. 프로세스 풀 오류가 나면 `--workers 1`로 실행한다.
 - 종료 코드: `0` 합격, `1` 오류(출력 없음), `2` 출력은 썼지만 검증 미달. 명령행 인자 오류도 `2`이며 이때는 출력이 없다.
 
 ## 5. 리포트 확인

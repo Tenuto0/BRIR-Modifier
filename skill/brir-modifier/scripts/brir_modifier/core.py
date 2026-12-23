@@ -7,15 +7,18 @@
 """
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from scipy.fft import next_fast_len
 from scipy.ndimage import gaussian_filter1d, minimum_filter1d, uniform_filter1d
 from scipy.optimize import brentq, minimize, root
-from scipy.signal import butter, fftconvolve, istft, lfilter, sosfilt, sosfiltfilt, stft
+from scipy.signal import butter, fftconvolve, istft, lfilter, sosfilt, sosfilt_zi, sosfiltfilt, stft
 from scipy.signal.windows import tukey
 
 from . import layouts
@@ -23,6 +26,11 @@ from . import layouts
 # 허용 범위 (ShapeConfig)
 CONFIG_RANGES = {"early_db": (-12.0, -2.0), "late_db": (-15.0, -2.0), "low_rel_db": (-12.0, -2.0),
                  "plateau_ms": (80.0, 350.0), "decay_t": (0.35, 1.5)}
+
+
+def recommended_workers() -> int:
+    """CLI와 GUI가 workers를 지정받지 않았을 때 쓰는 값. ShapeConfig의 기본값(1)과는 별개다."""
+    return max(1, min(8, (os.cpu_count() or 1) // 2))
 
 
 @dataclass(frozen=True)
@@ -129,6 +137,7 @@ T0_REF = 1150
 E1_ITERS, E1_RIPPLE_GOAL, E1_MIN_GAIN = 6, 3.0, 0.03
 E1_BAND, E1_MAX_DB = (200.0, 4000.0), 4.0
 E1_RIPPLE_PASS = 3.1
+E1_CONTROL_CHUNK = 8  # 자기상관 대조군 지연 평가 단위
 AP_DELAYS = [5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53]
 AP_LEN = 512
 
@@ -203,8 +212,44 @@ SOS = {
 OCT_SOS = {f: _bp(f / np.sqrt(2), min(f * np.sqrt(2), FS * 0.48)) for f in OCT_F}
 
 
+_BP_ZI = {k: sosfilt_zi(v) for k, v in SOS.items()}
+_OCT_ZI = {f: sosfilt_zi(v) for f, v in OCT_SOS.items()}
+
+
+def _along(x, s, axis):
+    index = [slice(None)] * x.ndim
+    index[axis] = s
+    return x[tuple(index)]
+
+
+def _fast_sosfiltfilt(sos, x, zi=None, axis=0):
+    """sosfiltfilt(sos, x, axis=axis)와 같은 연산. zi는 미리 계산한 sosfilt_zi(sos).
+
+    반환 배열의 메모리 배치(시간축 연속 뷰)도 같아야 이후 np.sum의 합산 순서가 유지된다.
+    """
+    x = np.asarray(x)
+    n_sections = len(sos)
+    ntaps = 2 * n_sections + 1
+    ntaps -= min((sos[:, 2] == 0).sum(), (sos[:, 5] == 0).sum())
+    edge = int(ntaps * 3)
+    if x.shape[axis] <= edge:  # 짧은 신호는 SciPy의 오류 처리를 그대로 쓴다
+        return sosfiltfilt(sos, x, axis=axis)
+    ext = np.concatenate((2 * _along(x, slice(0, 1), axis) - _along(x, slice(edge, 0, -1), axis),
+                          x,
+                          2 * _along(x, slice(-1, None), axis) - _along(x, slice(-2, -(edge + 2), -1), axis)),
+                         axis=axis)
+    zi = sosfilt_zi(sos) if zi is None else zi
+    shape = [1] * x.ndim
+    shape[axis] = 2
+    zi = zi.reshape([n_sections] + shape)
+    y = sosfilt(sos, ext, axis=axis, zi=zi * _along(ext, slice(0, 1), axis))[0]
+    y_0 = _along(y, slice(-1, None), axis)
+    y = sosfilt(sos, _along(y, slice(None, None, -1), axis), axis=axis, zi=zi * y_0)[0]
+    return _along(_along(y, slice(None, None, -1), axis), slice(edge, -edge), axis)
+
+
 def bp(x, key):
-    return sosfiltfilt(SOS[key], x, axis=0)
+    return _fast_sosfiltfilt(SOS[key], x, _BP_ZI[key])
 
 
 def energy(filtered, a, b):
@@ -232,6 +277,13 @@ def ramp(f, a, b, log=False):
     else:
         u = (f - a) / (b - a)
     return 0.5 - 0.5 * np.cos(np.pi * np.clip(u, 0, 1))
+
+
+# shelf_hp의 영위상 셸프 마스크 (nf, 1)
+SHELF_NFFT = 1 << 18
+_SHELF_F = np.fft.rfftfreq(SHELF_NFFT, 1 / FS)
+_SHELF_LOW = ((1.0 - ramp(_SHELF_F, 180.0, 280.0, log=True)) * ramp(_SHELF_F, 120.0, 150.0))[:, None]
+_SHELF_MAIN = ramp(_SHELF_F, 180.0, 280.0, log=True)[:, None]
 
 
 def rel_ms(t0):
@@ -306,8 +358,12 @@ PROJ_IC_SEL = (PROJ_C >= 245) & (PROJ_C <= 8100)
 
 def band_stats(seg, cs=AN_C, nfft=NFFT_AN):
     """(n, 2) 구간의 1/3옥타브 PL, PR, 교차(실수부)."""
+    return _band_stats_spec(np.fft.rfft(seg, nfft, axis=0), cs, nfft)
+
+
+def _band_stats_spec(S, cs, nfft):
+    """band_stats의 본체. S = rfft(seg, nfft, axis=0)."""
     f = np.fft.rfftfreq(nfft, 1 / FS)
-    S = np.fft.rfft(seg, nfft, axis=0)
     pl, pr, x = (np.zeros(len(cs)) for _ in range(3))
     for i, c in enumerate(cs):
         m = (f >= c / 2 ** (1 / 6)) & (f < c * 2 ** (1 / 6))
@@ -360,7 +416,11 @@ def fine_grid(lo, hi):
 
 def fine_db(x, fc, nfft):
     """(n, ch) 신호의 1/24옥타브 대역 평균 전력(dB). 반환 (대역, ch)."""
-    P = np.abs(np.fft.rfft(x, nfft, axis=0)) ** 2
+    return _fine_db_power(np.abs(np.fft.rfft(x, nfft, axis=0)) ** 2, fc, nfft)
+
+
+def _fine_db_power(P, fc, nfft):
+    """fine_db의 본체. P = |rfft(x, nfft, axis=0)|^2."""
     df = FS / nfft
     lo = np.ceil(fc * 2 ** (-1 / 48) / df).astype(int)
     hi = np.maximum(np.ceil(fc * 2 ** (1 / 48) / df).astype(int), lo + 1)
@@ -376,7 +436,10 @@ def smooth9(d):
 
 def ripple_std(x, lo, hi, nfft=NFFT_AN):
     """1/24옥타브 리플 표준편차(dB), 양귀 평균."""
-    d = fine_db(x, fine_grid(lo, hi), nfft)
+    return _ripple_of(fine_db(x, fine_grid(lo, hi), nfft))
+
+
+def _ripple_of(d):
     return float(np.mean(np.std(d - smooth9(d), axis=0)))
 
 
@@ -390,7 +453,7 @@ def edc_time(e, a_ms=180, b_ms=500):
 
 
 def octave_energy(y, t0, f):
-    return np.sum(sosfiltfilt(OCT_SOS[f], y, axis=0)[t0:] ** 2, axis=1)
+    return np.sum(_fast_sosfiltfilt(OCT_SOS[f], y, _OCT_ZI[f])[t0:] ** 2, axis=1)
 
 
 def decay_by_band(y, t0, bands=OCT_F, a_ms=180, b_ms=500):
@@ -471,7 +534,8 @@ def plateau_eval(sig, t0, theory):
         seg_dev[f] = db(s_lin) - db(th_s_lin)
         taper_dev[f] = db(t_lin) - db(th_t_lin)
 
-    m_t = np.mean(bp(sig, "mid") ** 2, axis=1)[t0:]
+    mid_power = np.mean(bp(sig, "mid") ** 2, axis=1)
+    m_t = mid_power[t0:]
     rel_500_lin = float(np.mean(m_t[ms(495):ms(505)]) / max(np.mean(m_t[ms(65):ms(350)]), 1e-30))
     th_500_lin = float(np.mean(theory[ms(495):ms(505)]) / max(np.mean(theory[ms(65):ms(350)]), 1e-30))
     return {
@@ -481,7 +545,7 @@ def plateau_eval(sig, t0, theory):
         "seg_dev_db": seg_dev, "taper_dev_db": taper_dev,
         "th_seg_lin": th_seg_lin, "th_taper_lin": th_taper_lin,
         "th_seg_db": th_seg_db, "th_taper_db": th_taper_db,
-        "smooth_60_400_db": smooth_dev(density20(sig), t0, theory),
+        "smooth_60_400_db": smooth_dev(uniform_filter1d(mid_power, ms(20), mode="constant"), t0, theory),
         "rel_500_lin": rel_500_lin, "th_500_lin": th_500_lin,
         "rel_500_dev_db": db(rel_500_lin) - db(th_500_lin),
     }
@@ -519,7 +583,7 @@ def metrics(y, t0):
 def octave_ratios(y, t0):
     out = {}
     for f in RATIO_F:
-        s = sosfiltfilt(OCT_SOS[f], y, axis=0)
+        s = _fast_sosfiltfilt(OCT_SOS[f], y, _OCT_ZI[f])
         out[f] = db(energy(s, t0 + ms(50), N) / energy(s, 0, t0 + ms(5)))
     return out
 
@@ -607,7 +671,7 @@ def ild_fir(gains_db):
 
 
 def itd_us(seg, key="ild"):
-    y = sosfiltfilt(SOS[key], seg, axis=0)
+    y = bp(seg, key)
     nfft = 1 << 18
     r = np.fft.irfft(np.fft.rfft(y[:, 0], nfft) * np.conj(np.fft.rfft(y[:, 1], nfft)), nfft)
     lag = 48
@@ -812,11 +876,14 @@ def solve_gamma(u, ic):
     def fn(g):
         return float(np.mean(np.cos(np.pi * np.exp(g * lu)))) - ic
 
-    if fn(0.05) >= 0:
+    f_lo = fn(0.05)
+    if f_lo >= 0:
         return 0.05
-    if fn(20.0) <= 0:
+    f_hi = fn(20.0)
+    if f_hi <= 0:
         return 20.0
-    return float(brentq(fn, 0.05, 20.0, xtol=2e-3, maxiter=25, disp=False))
+    ends = {0.05: f_lo, 20.0: f_hi}  # brentq가 다시 묻는 양 끝점
+    return float(brentq(lambda g: ends[g] if g in ends else fn(g), 0.05, 20.0, xtol=2e-3, maxiter=25, disp=False))
 
 
 class Projector:
@@ -854,7 +921,10 @@ class Projector:
                 continue
             step = max(1, int(np.ceil(sub.size / BRENT_MAX)))
             gamma[i0:i1] = solve_gamma(sub[::step][:BRENT_MAX], ic_cmd[bi])
-        half = 0.5 * np.sign(dphi) * np.pi * u ** gamma[:, None]
+        rows = gamma != 1.0  # u ** 1.0 == u인 행은 거듭제곱을 건너뛴다
+        warped = u.copy()
+        warped[rows] = u[rows] ** gamma[rows, None]
+        half = 0.5 * np.sign(dphi) * np.pi * warped
         Z[0] = ml * np.exp(1j * (mean_phase + half))
         Z[1] = mr * np.exp(1j * (mean_phase - half))
         return istft(Z, fs=FS, window="hann", nperseg=n, noverlap=3 * n // 4)[1][:, :L_TOT]
@@ -869,8 +939,9 @@ class Projector:
             for n in STFT_WINDOWS:
                 s = self.one_window(s, n, ic_cmd)
             seg = s[:, a:b].T
-            got = ic_of(band_stats(seg, PROJ_C))
-            rip = ripple_std(seg, 150, 8000)
+            S = np.fft.rfft(seg, NFFT_AN, axis=0)  # IC와 리플이 함께 쓴다
+            got = ic_of(_band_stats_spec(S, PROJ_C, NFFT_AN))
+            rip = _ripple_of(_fine_db_power(np.abs(S) ** 2, fine_grid(150, 8000), NFFT_AN))
             err = float(np.abs(got - self.tic)[PROJ_IC_SEL].max())
             ic_cmd = np.clip(ic_cmd + 0.8 * (self.tic - got), -0.97, 0.97)
             if prev is not None and prev - rip < 0.05 and err <= 0.03:
@@ -1012,11 +1083,14 @@ def third_ild(sig, cs, nfft=E1_NFFT):
     return 10 * np.log10((pl + 1e-30) / (pr + 1e-30))
 
 
-def flatten_early_e1_common(early_env, t0, autocorr_goal=None):
+def flatten_early_e1_common(early_env, t0, autocorr_goal=None, autocorr_goal_fn=None):
     """초기 성분 합 스펙트럼의 1/24옥타브 리플을 두 귀 공통 이득으로 줄인다.
 
     보정은 누적해 ±E1_MAX_DB로 제한하고 매번 원신호에 한 번만 적용한다. autocorr_goal이 있으면
     자기상관이 그 값 이하가 될 때까지도 반복한다.
+    autocorr_goal_fn은 지연 평가용이다(autocorr_goal보다 우선). 호출하면 (대조군 청크의 자기상관 최댓값,
+    청크 크기)를 차례로 내는 반복자를 주며, 판정에 필요할 때까지만 소비한다. 이때 기록의 autocorr_goal은
+    관측한 최댓값(하한, 미평가면 None), autocorr_goal_seen은 평가한 대조군 수다.
     반환: (결과, 기록, 최종 이득). 최종 이득은 er_no_ap에 같은 처리를 하는 데 쓴다.
     """
     mask = mask_20_60(t0)
@@ -1029,6 +1103,21 @@ def flatten_early_e1_common(early_env, t0, autocorr_goal=None):
     def gain_of(corr):
         return 10.0 ** (np.interp(lf, np.log2(E1_FC), corr) * edge / 20.0)
 
+    chunks = None if autocorr_goal_fn is None else iter(autocorr_goal_fn())
+    max_seen, seen = -np.inf, 0
+
+    def ac_within(ac):
+        """ac <= 목표(대조군 전체의 최댓값)인지."""
+        nonlocal max_seen, seen
+        if chunks is None:
+            return autocorr_goal is None or ac <= autocorr_goal
+        while not ac <= max_seen:
+            chunk = next(chunks, None)
+            if chunk is None:
+                return False
+            max_seen, seen = max(max_seen, chunk[0]), seen + chunk[1]
+        return True
+
     cum = np.zeros(len(E1_FC))
     cur = ref
     dev = common_spectrum_dev(cur)
@@ -1037,8 +1126,7 @@ def flatten_early_e1_common(early_env, t0, autocorr_goal=None):
     iters = 0
     while iters < E1_ITERS:
         rip_ok = now_rip <= E1_RIPPLE_GOAL
-        ac_ok = autocorr_goal is None or now_ac <= autocorr_goal
-        if rip_ok and ac_ok:
+        if rip_ok and ac_within(now_ac):
             break
         cand_corr = np.clip(cum - 0.5 * dev, -E1_MAX_DB, E1_MAX_DB)
         if np.abs(cand_corr - cum).max() < 1e-4:
@@ -1051,7 +1139,7 @@ def flatten_early_e1_common(early_env, t0, autocorr_goal=None):
             break
         if cand_rip >= now_rip and cand_ac >= now_ac:
             break
-        last = ac_ok and now_rip - cand_rip < E1_MIN_GAIN
+        last = now_rip - cand_rip < E1_MIN_GAIN and ac_within(now_ac)
         if last and cand_rip >= now_rip:
             break
         cur, dev, now_rip, now_ac, cum = cand, cand_dev, cand_rip, cand_ac, cand_corr
@@ -1060,7 +1148,9 @@ def flatten_early_e1_common(early_env, t0, autocorr_goal=None):
             break
 
     info = {"iters": iters, "ripple_before_db": first_rip, "ripple_after_db": now_rip,
-            "autocorr_before": first_ac, "autocorr_after": now_ac, "autocorr_goal": autocorr_goal,
+            "autocorr_before": first_ac, "autocorr_after": now_ac,
+            "autocorr_goal": autocorr_goal if chunks is None else (float(max_seen) if seen else None),
+            "autocorr_goal_seen": None if chunks is None else seen,
             "cum_corr_min_db": float(cum.min()), "cum_corr_max_db": float(cum.max()),
             "ild_max_change_db": float(np.abs(third_ild(cur, THIRD_E1) - third_ild(ref, THIRD_E1)).max()),
             "early_ic_change": float(abs(broad_ic(bp(cur, "ic")[wa:wb]) - broad_ic(bp(ref, "ic")[wa:wb]))),
@@ -1079,8 +1169,8 @@ ILD_EARLY_C = centers(-3, 9)      # 500Hz~8kHz
 ILD_EARLY_LOW_C = centers(-7, -4)  # 약 200~400Hz
 
 
-def early_controls(sig, t0, idx, base_seed, count):
-    """sig와 1/3옥타브 평활 스펙트럼, 4ms 시간 포락선이 같은 독립 난수. 각 항목은 t0부터 100ms 조각."""
+def _early_control_basis(sig, t0):
+    """대조군이 공유하는 (길이, nfft, 평활 크기 스펙트럼, 시간 포락선)."""
     a, b = t0 + ms(20), t0 + ms(61.5)
     seg = sig[a:b]
     n, nfft = len(seg), 1 << 15
@@ -1091,8 +1181,14 @@ def early_controls(sig, t0, idx, base_seed, count):
     hi = np.maximum(np.searchsorted(f, f * 2 ** (1 / 6), "right"), lo + 1)
     mag = np.sqrt(np.maximum((cs[hi] - cs[lo]) / (hi - lo)[:, None], 0))
     env = np.sqrt(np.maximum(uniform_filter1d(seg ** 2, ms(4), axis=0, mode="constant"), 0))
+    return n, nfft, mag, env
+
+
+def early_controls_chunk(sig, t0, idx, base_seed, start_k, stop_k, basis=None):
+    """early_controls의 start_k <= k < stop_k 항목만 만든다. basis를 주면 sig 분석을 다시 하지 않는다."""
+    n, nfft, mag, env = _early_control_basis(sig, t0) if basis is None else basis
     out = []
-    for k in range(count):
+    for k in range(start_k, stop_k):
         rng = np.random.default_rng([base_seed, k, 7, idx])
         s = np.fft.irfft(np.fft.rfft(rng.standard_normal((nfft, 2)), axis=0) * mag, nfft, axis=0)[:n]
         s /= np.sqrt(np.mean(s ** 2, axis=0)) + 1e-30
@@ -1100,6 +1196,11 @@ def early_controls(sig, t0, idx, base_seed, count):
         y[ms(20):ms(61.5)] = s * env
         out.append(y)
     return out
+
+
+def early_controls(sig, t0, idx, base_seed, count):
+    """sig와 1/3옥타브 평활 스펙트럼, 4ms 시간 포락선이 같은 독립 난수. 각 항목은 t0부터 100ms 조각."""
+    return early_controls_chunk(sig, t0, idx, base_seed, 0, count)
 
 
 def early_autocorr_max(sig, t0, already_sliced=False):
@@ -1118,13 +1219,10 @@ def early_xcorr_max(dry_f_full, sig, t0, already_sliced=False):
     a = dry_f_full[t0 + ms(5):t0 + ms(15)]
     ea = np.sum(a ** 2, axis=0)
     sig_f = bp(sig if already_sliced else sig[t0:t0 + ms(100)], "xc")
-    best = 0.0
-    for lag in range(ms(12), ms(18) + 1):
-        s = sig_f[ms(5) + lag:ms(15) + lag]
-        v = np.abs(np.sum(a * s, axis=0)) / np.sqrt(ea * np.sum(s ** 2, axis=0) + 1e-30)
-        best = max(best, float(v.max()))
-    return best
-
+    # (지연, 귀, 시간) 뷰. 시간축을 마지막에 원래 보폭 그대로 두어야 지연별 np.sum과 합산 순서가 같다
+    windows = sliding_window_view(sig_f[ms(5) + ms(12):ms(15) + ms(18)], len(a), axis=0)
+    v = np.abs(np.sum(a.T * windows, axis=-1)) / np.sqrt(ea * np.sum(windows ** 2, axis=-1) + 1e-30)
+    return float(np.fmax.reduce(v.max(axis=1), initial=0.0))  # NaN인 지연은 건너뛴다
 
 
 
@@ -1356,7 +1454,7 @@ class ChannelPlan:
 
 
 # ---------------------------------------------------------------- 시드 평가 워커(Windows spawn)
-_WORKER_KEYS = ("cfg", "plan", "t0s", "target", "nfft_raw", "KF", "D", "trans_base", "low_repr")
+_WORKER_KEYS = ("cfg", "plan", "t0s", "target", "nfft_raw", "KF", "D", "trans_base")
 _WORKER = None
 
 
@@ -1369,10 +1467,20 @@ def _seed_worker_init(state):
     _WORKER = worker
 
 
-def _seed_worker(task):
+def _stat_worker(task):
     c, seed = task
     s = _WORKER.make_stat(c, seed)
-    return s, _WORKER.proj_info[f"{c}:{seed}"], _WORKER.score(c, s)
+    return s, _WORKER.proj_info[f"{c}:{seed}"]
+
+
+def _seed_worker(task):
+    """(채널, 시드, low_repr, s_stat). s_stat이 있으면 점수만 계산한다."""
+    c, seed, low_repr, s_stat = task
+    _WORKER.low_repr = low_repr
+    if s_stat is not None:
+        return None, None, _WORKER.score(c, s_stat)
+    s, info = _stat_worker((c, seed))
+    return s, info, _WORKER.score(c, s)
 
 
 # ---------------------------------------------------------------- 합성 준비
@@ -1409,7 +1517,9 @@ class Synth:
         self.stats, self.proj_info = {}, {}
         self.scores = {c: {} for c in active}
         self.seeds, self.seed_info = {}, {}
-        self.choose_low_repr(reference_lock)
+        # low_repr는 select_seeds()가 seed 0의 s_stat을 만든 뒤 확정한다
+        self._reference_lock = reference_lock
+        self.low_repr, self.low_repr_mode, self.low_repr_estimate = LOW_REPR, "default", None
 
     def make_target(self):
         """후기 크기/IC 목표. 반향이 있는 지상 채널 -> 전체 유효 채널 -> HRTF 커널 순으로 쓴다."""
@@ -1445,13 +1555,12 @@ class Synth:
             pr += w[i] * st[1]
         return [pl, pr, np.sinc(2 * AN_C * 0.18 / 343) * np.sqrt(pl * pr)], "kernel_fallback"
 
-    def choose_low_repr(self, reference_lock):
+    def choose_low_repr(self, reference_lock, seed0_map):
         """시드 평가용 g_lo / g_l. 입력 추정 중앙값이 [1.2, 2.7] 밖일 때만 추정값을 쓴다."""
         ratios = []
         for c in self.plan.active:
             t0 = self.t0s[c]
-            s = self.make_stat(c, 0)
-            _, low = self.normalize(c, *self.shelf_hp(c, s))
+            _, low = self.normalize(c, *self.shelf_hp(c, seed0_map[c]))
             e_low = energy(bp(low * late_mask(t0, self.cfg), "low"), t0 + ms(50), N)
             g_l = np.sqrt(self.trans_base["scale_late"] * self.D[c] / FS)
             t_lo = lin(self.cfg.late_db) * lin(self.cfg.low_rel_db) * self.Dlo[c]
@@ -1536,8 +1645,9 @@ class Synth:
 
     def shelf_hp(self, c, s_stat, hpf=None):
         """동상 영위상 셸프(진폭 상보) 분해 뒤 HPF. 반환: (main, low)."""
-        low = zp(s_stat, lambda f: (1.0 - ramp(f, 180.0, 280.0, log=True)) * ramp(f, 120.0, 150.0))
-        main = zp(s_stat, lambda f: ramp(f, 180.0, 280.0, log=True))
+        S = np.fft.rfft(s_stat, SHELF_NFFT, axis=0)
+        low = np.fft.irfft(S * _SHELF_LOW, SHELF_NFFT, axis=0)[:len(s_stat)]
+        main = np.fft.irfft(S * _SHELF_MAIN, SHELF_NFFT, axis=0)[:len(s_stat)]
         if hpf is None:
             hpf = self.plan.hpf(c)
         return hp_causal(main, hpf), hp_causal(low, hpf)
@@ -1586,19 +1696,32 @@ class Synth:
         t0 = min(self.t0s["FL"], self.t0s["FR"])
         return float(np.abs(late_ic(s, t0) - ic_of(self.target))[IC_HI].max())
 
-    def evaluate(self, tasks):
-        """(채널, 시드) 순서대로 (s_stat, 점수)를 낸다. workers > 1이면 계산만 병렬이고 순서는 같다."""
-        if self.cfg.workers <= 1 or len(tasks) < 2:
+    def evaluate(self, tasks, executor=None):
+        """seed 0으로 low_repr를 정한 뒤 tasks의 (채널, 시드) 순서대로 (s_stat, 점수)를 낸다.
+
+        seed 0의 s_stat은 한 번만 만들어 점수에도 쓴다. executor가 있으면 계산만 병렬이고 순서는 같다.
+        """
+        active = self.plan.active
+        if executor is None:
+            seed0_map = {c: self.make_stat(c, 0) for c in active}
+        else:
+            seed0_map = {}
+            for c, (s, info) in zip(active, executor.map(_stat_worker, [(c, 0) for c in active])):
+                seed0_map[c] = s
+                self.proj_info[f"{c}:0"] = info
+        self.choose_low_repr(self._reference_lock, seed0_map)
+        if executor is None:
             for c, seed in tasks:
-                s = self.make_stat(c, seed)
+                s = seed0_map[c] if seed == 0 else self.make_stat(c, seed)
                 yield s, self.score(c, s)
             return
-        state = {k: getattr(self, k) for k in _WORKER_KEYS}
-        with ProcessPoolExecutor(max_workers=min(self.cfg.workers, len(tasks), 61),
-                                 initializer=_seed_worker_init, initargs=(state,)) as pool:
-            for (c, seed), (s, info, sc) in zip(tasks, pool.map(_seed_worker, tasks)):
+        jobs = [(c, seed, self.low_repr, seed0_map[c] if seed == 0 else None) for c, seed in tasks]
+        for (c, seed), (s, info, sc) in zip(tasks, executor.map(_seed_worker, jobs)):
+            if seed == 0:
+                s = seed0_map[c]
+            else:
                 self.proj_info[f"{c}:{seed}"] = info
-                yield s, sc
+            yield s, sc
 
     def select_seeds(self):
         """합격선 조기 종료 없이 전 시드를 평가한다. 선택한 시드의 s_stat만 남긴다."""
@@ -1607,7 +1730,24 @@ class Synth:
         pool = range(self.cfg.seed_pool)
         tasks = [(c, seed) for seed in pool for c in ("FL", "FR")] if joint else []
         tasks += [(c, seed) for c in singles for seed in pool]
-        results = self.evaluate(tasks)
+        if self.cfg.workers <= 1:
+            self._pick_seeds(singles, self.evaluate(tasks))
+            return
+        seed0_tasks = [(c, 0) for c in self.plan.active]
+        rest_tasks = [t for t in tasks if t[1] != 0]
+        state = {k: getattr(self, k) for k in _WORKER_KEYS}
+        try:
+            with ProcessPoolExecutor(max_workers=min(self.cfg.workers, max(len(seed0_tasks), len(rest_tasks)), 61),
+                                     initializer=_seed_worker_init, initargs=(state,)) as executor:
+                self._pick_seeds(singles, self.evaluate(tasks, executor))
+        except BrokenProcessPool as exc:
+            raise RuntimeError("시드 평가 프로세스가 비정상 종료되었습니다(메모리 부족 등). "
+                               "--workers 1로 다시 실행하세요") from exc
+
+    def _pick_seeds(self, singles, results):
+        """evaluate()의 결과를 같은 순서로 받아 채널별 시드를 고른다."""
+        joint = self.plan.has_front_pair
+        pool = range(self.cfg.seed_pool)
         if joint:
             best, devs = None, []
             for seed in pool:
@@ -1641,7 +1781,7 @@ class Synth:
             self.seeds[c] = best[1]
             self.stats[c, best[1]] = best[2]
             self.log(f"  → {c} 시드 {best[1]} 선택")
-        for _ in results:  # 생성기를 끝내 프로세스 풀을 닫는다
+        for _ in results:  # 생성기를 끝내 seed 0 임시 결과를 버린다
             pass
 
     def seed_key(self, c, seed):
@@ -1699,10 +1839,16 @@ class Renderer:
         noap_env = apply_fir(noap, fe) * emask * amp
         sc = early_norm(env, t0, trans)
         env, noap_env = env * sc, noap_env * sc
-        goal = max(early_autocorr_max(s, t0, True)
-                   for s in early_controls(env, t0, self.plan.seed_id[c], self.cfg.base_seed,
-                                           self.cfg.early_control_count))
-        er, e1info, gain = flatten_early_e1_common(env, t0, goal)
+
+        def goal_chunks():
+            basis = _early_control_basis(env, t0)
+            count = self.cfg.early_control_count
+            for k in range(0, count, E1_CONTROL_CHUNK):
+                controls = early_controls_chunk(env, t0, self.plan.seed_id[c], self.cfg.base_seed, k,
+                                                min(k + E1_CONTROL_CHUNK, count), basis)
+                yield max(early_autocorr_max(s, t0, True) for s in controls), len(controls)
+
+        er, e1info, gain = flatten_early_e1_common(env, t0, autocorr_goal_fn=goal_chunks)
         noap_e1 = e1_apply(noap_env, gain, emask)
         sc = early_norm(er, t0, trans)
         return er * sc, noap_e1 * sc, e1info, einfo

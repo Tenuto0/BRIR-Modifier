@@ -418,7 +418,9 @@
       if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("설정 JSON은 객체여야 합니다");
       const reply = await api("/api/preview", { method: "POST", body: { config: data } });
       showNotice("");
-      replaceConfig(reply.normalized_config);
+      const config = reply.normalized_config;
+      if (!Object.hasOwn(data, "workers")) config.workers = app.boot.recommended_workers;
+      replaceConfig(config);
     } catch (error) {
       showNotice(`설정을 불러오지 못했습니다: ${error.message}`);
     }
@@ -665,6 +667,8 @@
       return;
     }
     hello();
+    // workers는 소리 설정이 아니다. GUI의 기본값(초기값, 전체 기본값)만 권장 프로세스 수로 둔다
+    app.boot.defaults = { ...app.boot.defaults, workers: app.boot.recommended_workers };
     app.config = { ...app.boot.defaults };
     for (const item of app.boot.layouts) {
       $("layout").append(element("option", { value: item.name, textContent: `${item.name} (${item.n_channels}ch)` }));

@@ -327,6 +327,12 @@ def test_config_defaults_and_preservation():
         check(boot["defaults"] == default, f"bootstrap 기본값이 다름: {boot['defaults']}")
         check(client.post("/api/preview", {"config": boot["defaults"]})["is_default_profile"] is True,
               "기본 설정이 기본 프로필이 아님")
+        recommended = boot.get("recommended_workers")
+        check(isinstance(recommended, int) and 1 <= recommended <= 8, f"recommended_workers가 다름: {recommended!r}")
+        # GUI 화면의 초기 설정: workers만 권장값이며 소리 프로필은 그대로 기본이다
+        reply = client.post("/api/preview", {"config": dict(boot["defaults"], workers=recommended)})
+        check(reply["is_default_profile"] is True, "권장 workers를 넣은 기본 설정이 기본 프로필이 아님")
+        check(reply["normalized_config"] == dict(default, workers=recommended), "workers가 보존되지 않음")
 
         steps = {"early_db": (0.1, 1), "late_db": (0.1, 1), "low_rel_db": (0.1, 1), "plateau_ms": (1, 0),
                  "decay_t": (0.01, 2)}

@@ -123,7 +123,7 @@ python scripts/modify_brir.py <입력.wav> <출력.wav> --layout <배치.json>
 | `--early-mode` | `auto` | `auto`, `shift`, `ceil`, `synthetic` |
 | `--head` | `trim` | `trim`은 앞 지연을 입력 수준으로, `full`은 직접음을 23.94 ms에 유지 |
 | `--preset` | `quality` | `fast`는 후기 시드 수를 12에서 4로 줄임 |
-| `--workers` | 1 | 후기 시드 평가 프로세스 수 |
+| `--workers` | 자동 | 후기 시드 평가 프로세스 수(생략 시 `max(1, min(8, CPU//2))`, 프로세스 오류 시 `--workers 1`) |
 | `--config` | | 설정 JSON |
 | `--report` | `<출력.wav>.report.json` | 리포트 경로 |
 | `--ignore-polarity-check` | | 좌우 뒤바뀜 검사 위반을 무시 |
@@ -163,13 +163,17 @@ python -B tests/test_gui.py
 
 ## 소요 시간 (실측)
 
+Windows, 16스레드 CPU 기준(`run_core` + `verify` 전체).
+
 | 대상 | 시간 |
 | --- | --- |
-| 기준 9.1.4 (13채널, `quality`, `workers=1`) | 약 4분 |
-| 합성 5.1 (`fast` + 테스트 축소 설정) | 약 35~40초 |
-| `test_universal.py` 전체 10개 | 약 281초 |
+| 기준 9.1.4 (13채널, `quality`, `workers=8` 자동) | 약 2분 22초 (`run_core` 125초 + `verify` 17초) |
+| 기준 9.1.4 (13채널, `quality`, `workers=1`) | 약 3분 31초 (`run_core` 196초 + `verify` 15초) |
+| 합성 5.1 (`fast` + 테스트 축소 설정, `workers=1`) | 약 28~38초 |
+| `test_gui.py` 전체 7개 | 약 1분 20초~2분 |
+| `test_universal.py` 전체 10개 | 약 3분 30초~5분 |
 
-PC와 설정에 따라 달라집니다. 다른 조합은 재지 않았습니다.
+PC와 전력·열 상태, 설정에 따라 달라집니다.
 
 ## 검증 범위
 
