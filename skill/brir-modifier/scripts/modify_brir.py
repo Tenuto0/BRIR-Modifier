@@ -13,7 +13,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from brir_modifier import core, early_fallback, layouts, verify  # noqa: E402
+from brir_modifier import __version__, core, early_fallback, layouts, verify  # noqa: E402
 from brir_modifier import io as brir_io  # noqa: E402
 
 PRESET_SEED_POOL = {"quality": 12, "fast": 4}
@@ -149,6 +149,7 @@ def shape_file(input_path, output_path, *, layout_arg="auto", config=None, early
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="BRIR 외부화·공간감 셰이핑")
+    p.add_argument("--version", action="version", version=f"BRIR Modifier v{__version__}")
     p.add_argument("input", help="다채널 WAV 또는 스피커별 WAV 폴더")
     p.add_argument("output", nargs="?", help="출력 WAV (--inspect가 아니면 필수)")
     p.add_argument("--inspect", action="store_true", help="변환 없이 입력 진단만 출력")

@@ -21,7 +21,7 @@ import numpy as np
 
 from .jobs import ApiError, ConflictError, JobManager, choice, resolve_config
 from .jobs import kill_tree, modify_brir, layouts
-from brir_modifier import core  # jobs가 scripts 경로를 등록한 뒤에 가져온다
+from brir_modifier import __version__, core  # jobs가 scripts 경로를 등록한 뒤에 가져온다
 
 GUI_DIR = Path(__file__).resolve().parent
 DIALOG = GUI_DIR / "dialog.py"
@@ -178,6 +178,7 @@ class Lifecycle:
 
 def bootstrap(no_browser):
     return {
+        "version": __version__,
         "defaults": dataclasses.asdict(core.ShapeConfig()),
         "ranges": core.CONFIG_RANGES,
         "preset_seed_pool": modify_brir.PRESET_SEED_POOL,

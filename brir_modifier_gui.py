@@ -5,6 +5,7 @@
 import argparse
 import importlib
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -20,6 +21,17 @@ ROOT = Path(__file__).resolve().parent
 SKILL_DIR = ROOT / "skill" / "brir-modifier"
 REQUIRED = ("numpy", "scipy", "soundfile")
 REEXEC_ENV = "BRIR_GUI_REEXEC"
+
+
+def app_version():
+    init_file = SKILL_DIR / "scripts" / "brir_modifier" / "__init__.py"
+    try:
+        m = re.search(r'__version__\s*=\s*"([^"]+)"', init_file.read_text(encoding="utf-8"))
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    return "0.1.0-beta.1"
 
 
 def missing_packages():
@@ -84,6 +96,7 @@ def main(argv=None):
         if stream is not None:
             stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="BRIR Modifier 로컬 웹 GUI")
+    parser.add_argument("--version", action="version", version=f"BRIR Modifier v{app_version()}")
     parser.add_argument("--no-browser", action="store_true", help="브라우저를 자동으로 열지 않는다")
     parser.add_argument("--port", type=int, default=0, help="포트(기본 0: 빈 포트 자동 할당)")
     args = parser.parse_args(argv)

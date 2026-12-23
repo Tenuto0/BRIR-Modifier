@@ -667,6 +667,11 @@
       return;
     }
     hello();
+    if (app.boot.version) {
+      $("app-version").textContent = `v${app.boot.version}`;
+      $("app-version").hidden = false;
+      document.title = `BRIR Modifier v${app.boot.version}`;
+    }
     // workers는 소리 설정이 아니다. GUI의 기본값(초기값, 전체 기본값)만 권장 프로세스 수로 둔다
     app.boot.defaults = { ...app.boot.defaults, workers: app.boot.recommended_workers };
     app.config = { ...app.boot.defaults };
