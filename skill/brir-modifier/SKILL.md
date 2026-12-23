@@ -1,6 +1,6 @@
 ---
 name: brir-modifier
-description: BRIR(바이노럴 룸 임펄스 응답, binaural room impulse response)을 홀 음향으로 셰이핑한다. 원본 초기반사 이식(early reflections), 방 모드 없는 후기 잔향(modal-free late reverb), 공간감, 거리감, 200 ms 평탄 + T=0.72 s 지수 감쇠. HeSuVi, Impulcifer 등 다채널 BRIR/HRIR WAV를 변환·진단·튜닝해 달라는 요청에 사용.
+description: BRIR(바이노럴 룸 임펄스 응답, binaural room impulse response)의 외부화와 공간감을 극대화한다. 원본 초기반사 이식(early reflections), 방 모드 없는 후기 잔향(modal-free late reverb), 외부화, 공간감, 거리감, 200 ms 평탄 + T=0.72 s 지수 감쇠. HeSuVi, Impulcifer 등 다채널 BRIR/HRIR WAV를 변환·진단·튜닝해 달라는 요청에 사용.
 ---
 
 # BRIR Modifier

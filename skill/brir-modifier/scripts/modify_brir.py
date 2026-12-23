@@ -1,4 +1,4 @@
-"""BRIR 홀 셰이핑 CLI.
+"""BRIR 외부화·공간감 셰이핑 CLI.
 
 사용: python modify_brir.py <입력 WAV|폴더> <출력 WAV> [옵션]
       python modify_brir.py <입력 WAV|폴더> --inspect
@@ -140,7 +140,7 @@ def shape_file(input_path, output_path, *, layout_arg="auto", config=None, early
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="BRIR 홀 셰이핑")
+    p = argparse.ArgumentParser(description="BRIR 외부화·공간감 셰이핑")
     p.add_argument("input", help="다채널 WAV 또는 스피커별 WAV 폴더")
     p.add_argument("output", nargs="?", help="출력 WAV (--inspect가 아니면 필수)")
     p.add_argument("--inspect", action="store_true", help="변환 없이 입력 진단만 출력")
