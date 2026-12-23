@@ -43,13 +43,6 @@
 
 어느 환경이든 원본과 같은 출력 게인 구조에서 `recommended_gain` 값을 더해 비교한다. 값이 음수면 낮춘다.
 
-### Omniphony
-
-- **`Hybrid room`을 끈다.** 켜 두면 BRIR의 후기 구간이 FDN 리버브로 바뀌어 이 도구가 만든 잔향이 사라진다.
-- **앰비소닉 센드를 끈다.** 켜 두면 잔향이 겹친다.
-- `omniphony_loader_gain_db`를 적용한다.
-- 16/32트랙이 아닌 출력은 [사이드카를 바꾼다](layouts.md#omniphony에서-출력-읽기).
-
 ### HeSuVi / Equalizer APO / 일반 컨볼버
 
 - `raw_convolver_gain_db`를 적용한다(예: Equalizer APO의 `Preamp`).

@@ -11,11 +11,11 @@
 | 트랙 수 | 자동 인식 |
 | --- | --- |
 | 14 | `hesuvi-14ch` |
-| 16 | `omniphony-16ch` |
+| 16 | `7.1-16ch` |
 | 30 | `hesuvi-30ch` |
-| 32 | `omniphony-32ch` |
+| 32 | `standard-32ch` |
 
-명시 지정 전용: `stereo-2ch`, `stereo-4ch`, `5.1-12ch`, `7.1-16ch`, `7.1.4-24ch`, `9.1.4-28ch`, JSON 커스텀.
+명시 지정 전용: `stereo-2ch`, `stereo-4ch`, `5.1-12ch`, `7.1.4-24ch`, `9.1.4-28ch`, JSON 커스텀.
 
 `2/4/12/24/28` 트랙은 배치가 모호해 지정하지 않으면 오류다.
 
@@ -25,8 +25,8 @@
 
 | 프리셋 | 스피커 순서 |
 | --- | --- |
-| `omniphony-32ch` | FL FR FC LFE BL BR SL SR WL WR TFL TFR TSL TSR TBL TBR |
-| `omniphony-16ch`, `7.1-16ch` | FL FR FC LFE BL BR SL SR |
+| `standard-32ch` | FL FR FC LFE BL BR SL SR WL WR TFL TFR TSL TSR TBL TBR |
+| `7.1-16ch` | FL FR FC LFE BL BR SL SR |
 | `9.1.4-28ch` | FL FR FC LFE BL BR SL SR WL WR TFL TFR TBL TBR |
 | `7.1.4-24ch` | FL FR FC LFE BL BR SL SR TFL TFR TBL TBR |
 | `5.1-12ch` | FL FR FC LFE **SL SR** |
@@ -70,32 +70,7 @@ SL-left SL-right
 
 - 접미사는 `-left/-right` 또는 `-l/-r`(`_`도 가능). 이름 수는 트랙 수와 같아야 한다.
 - 표준 이름만 쓸 수 있다. 다른 이름은 JSON을 쓴다.
-- 결과 배치가 `omniphony-32ch`, `omniphony-16ch`, `7.1-16ch`가 아니면 도구가 `<출력.wav>.channels.txt`를 함께 쓴다.
-
-## Omniphony에서 출력 읽기
-
-**Omniphony의 `.channels.txt`는 형식이 다르다.** 트랙이 아니라 **스피커마다 이름 하나**(`FL FR ...`)이며, 각 스피커는 연속한 (L, R) 두 트랙이다. 이 도구가 쓴 `-left/-right` 사이드카를 그대로 두면 스피커 수가 맞지 않아 로드에 실패한다.
-
-(Omniphony 로더 소스 `hrir_wav.rs` 기준이며, 이 도구의 출력을 실제로 로드해 확인하지는 않았다.)
-
-- 16/32트랙 표준 출력: 사이드카가 없으므로 그대로 쓴다.
-- 그 밖의 연속 쌍 출력: 도구가 쓴 사이드카의 이름을 바꿔 보관하고, 같은 이름의 파일을 새로 만든다. 예(`5.1-12ch`):
-
-```text
-FL FR FC LFE SL SR
-```
-
-- HeSuVi 14/30ch 출력: 트랙 순서가 달라 사이드카로 해결되지 않는다. HeSuVi 계열에서 쓴다.
-
-사이드카가 없으면 Omniphony는 `2k` 트랙을 32ch 순서의 **앞 `k`개 슬롯**으로 읽는다.
-
-| 출력 | 직관적 배치 | Omniphony가 읽는 배치 |
-| --- | --- | --- |
-| 12ch | … LFE **SL SR** | … LFE **BL BR** |
-| 24ch | … SR **TFL TFR TBL TBR** | … SR **WL WR TFL TFR** |
-| 28ch | … TFR **TBL TBR** | … TFR **TSL TSR** |
-
-반대로 Omniphony 형식 사이드카가 붙은 입력은 이 도구가 읽지 못한다. `--layout`을 지정하면 사이드카를 무시한다.
+- 결과 배치가 `standard-32ch`, `7.1-16ch`가 아니면 도구가 `<출력.wav>.channels.txt`를 함께 쓴다.
 
 ## 분할 WAV 폴더
 
@@ -136,7 +111,7 @@ FL FR FC LFE SL SR
 
 모든 항목에 `name`, `left`, `right`가 필요하다. 표준 이름이 아닌 스피커는 `az`(왼쪽이 음수), `el`, `role`(`front`, `center`, `side_rear`, `ceiling`, `lfe`)이 모두 필요하다.
 
-예제: [omniphony_32ch.json](../layouts/omniphony_32ch.json), [hesuvi_14ch.json](../layouts/hesuvi_14ch.json), [surround_51.json](../layouts/surround_51.json), [stereo_4ch.json](../layouts/stereo_4ch.json)
+예제: [standard_32ch.json](../layouts/standard_32ch.json), [hesuvi_14ch.json](../layouts/hesuvi_14ch.json), [surround_51.json](../layouts/surround_51.json), [stereo_4ch.json](../layouts/stereo_4ch.json)
 
 ## LFE 3가지 모드
 
@@ -145,8 +120,6 @@ FL FR FC LFE SL SR
 | `silent` | LFE가 없거나 무음 | 0 |
 | `scaled_fc_copy` | LFE가 FC의 상수배(상대 잔차 ≤ 1e-3) | 처리된 FC × 같은 배율 |
 | `passthrough` | 그 밖 | 셰이핑 없이 유지(정규화의 시간 이동·리샘플은 적용) |
-
-Omniphony의 WAV 로더는 LFE 트랙을 쓰지 않고 center 응답으로 LFE를 렌더한다.
 
 ## 좌우 뒤바뀜 검사
 

@@ -295,5 +295,5 @@ def save_wav(path, y, fs, subtype="FLOAT", file_format="WAV"):
 def save_output(path, y, fs, layout, file_format="WAV"):
     """WAV를 쓰고, 비표준 레이아웃이면 <output>.channels.txt도 쓴다."""
     save_wav(path, y, fs, "FLOAT", file_format)
-    if not layout.is_standard_omniphony:
+    if not layout.is_standard_layout:
         layouts.write_channels_sidecar(f"{os.fspath(path)}.channels.txt", layout)

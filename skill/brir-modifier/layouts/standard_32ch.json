@@ -1,7 +1,7 @@
 {
-  "name": "omniphony-32ch",
+  "name": "standard-32ch",
   "n_channels": 32,
-  "standard_omniphony": true,
+  "standard_layout": true,
   "speakers": [
     {"name": "FL", "left": 0, "right": 1, "az": -30, "el": 0, "role": "front"},
     {"name": "FR", "left": 2, "right": 3, "az": 30, "el": 0, "role": "front"},

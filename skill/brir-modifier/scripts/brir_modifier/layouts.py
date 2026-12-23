@@ -35,7 +35,7 @@ DEFAULT_ROLES = {"FL": "front", "FR": "front", "FC": "center", "LFE": "lfe",
 PAIR_ORDER = (("FC",), ("FL", "FR"), ("WL", "WR"), ("SL", "SR"), ("BL", "BR"),
               ("TFL", "TFR"), ("TBL", "TBR"), ("TSL", "TSR"))
 
-AUTO_LAYOUTS = {14: "hesuvi-14ch", 16: "omniphony-16ch", 30: "hesuvi-30ch", 32: "omniphony-32ch"}
+AUTO_LAYOUTS = {14: "hesuvi-14ch", 16: "7.1-16ch", 30: "hesuvi-30ch", 32: "standard-32ch"}
 
 
 @dataclass(frozen=True)
@@ -89,7 +89,7 @@ class LayoutSpec:
     n_channels: int
     speakers: tuple
     channel_labels: tuple
-    is_standard_omniphony: bool = False
+    is_standard_layout: bool = False
 
     def active_speakers(self, x):
         """두 귀 모두 신호가 있는 비-LFE 스피커(시드 번호 순)."""
@@ -154,14 +154,14 @@ def make_speaker(name, left, right, az=None, el=None, role=None):
     return Speaker(name, int(left), int(right), az, float(el), role)
 
 
-def make_layout(name, n_channels, speakers, is_standard_omniphony=False):
+def make_layout(name, n_channels, speakers, is_standard_layout=False):
     speakers = tuple(speakers)
     used = [i for s in speakers for i in (s.left_idx, s.right_idx)]
     if len(set(used)) != len(used) or any(i < 0 or i >= n_channels for i in used):
         raise ValueError(f"{name}: 트랙 번호가 겹치거나 범위(0~{n_channels - 1})를 벗어납니다")
     if len({s.name for s in speakers}) != len(speakers):
         raise ValueError(f"{name}: 스피커 이름이 겹칩니다")
-    return LayoutSpec(name, int(n_channels), speakers, _labels(speakers, n_channels), is_standard_omniphony)
+    return LayoutSpec(name, int(n_channels), speakers, _labels(speakers, n_channels), is_standard_layout)
 
 
 def _sequential(name, names, standard=False):
@@ -178,8 +178,7 @@ def _hesuvi14_speakers():
 
 def _builtins():
     out = {
-        "omniphony-32ch": _sequential("omniphony-32ch", STANDARD_ORDER, True),
-        "omniphony-16ch": _sequential("omniphony-16ch", STANDARD_ORDER[:8], True),
+        "standard-32ch": _sequential("standard-32ch", STANDARD_ORDER, True),
         "hesuvi-14ch": make_layout("hesuvi-14ch", 14, _hesuvi14_speakers()),
     }
     extra = ("WL", "WR", "TFL", "TFR", "TSL", "TSR", "TBL", "TBR")
@@ -206,7 +205,7 @@ def load_layout_json(path):
         speakers = [make_speaker(s["name"], s["left"], s["right"], s.get("az"), s.get("el"), s.get("role"))
                     for s in data["speakers"]]
         return make_layout(data.get("name", "custom"), data["n_channels"], speakers,
-                           bool(data.get("standard_omniphony", False)))
+                           bool(data.get("standard_layout", False)))
     except (KeyError, TypeError) as exc:
         raise ValueError(f"레이아웃 JSON 형식이 잘못되었습니다({os.path.basename(str(path))}): {exc}") from exc
 

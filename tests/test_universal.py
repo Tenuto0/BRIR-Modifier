@@ -274,7 +274,7 @@ def test_layouts():
         check([(s.name, s.left_idx, s.right_idx, s.role) for s in loaded.layout.speakers]
               == [(s.name, s.left_idx, s.right_idx, s.role) for s in LAYOUT_51.speakers], "사이드카 해석이 다름")
 
-        for layout, has_sidecar in ((h14, True), (layouts.BUILTIN_LAYOUTS["omniphony-16ch"], False)):
+        for layout, has_sidecar in ((h14, True), (layouts.BUILTIN_LAYOUTS["7.1-16ch"], False)):
             out = os.path.join(tmp, f"save-{layout.name}.wav")
             brir_io.save_output(out, np.zeros((16, layout.n_channels)), FS, layout)
             check(os.path.isfile(out + ".channels.txt") == has_sidecar, f"{layout.name} 사이드카 저장 규칙이 다름")

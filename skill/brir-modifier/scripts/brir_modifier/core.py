@@ -2060,14 +2060,14 @@ def run_core(x_48k: np.ndarray, t0s: dict[str, int] | None = None, config: Shape
              noise_floor_info=None, lfe_info=None, canonical_input: bool = True) -> CoreResult:
     """(98646, C) 48kHz, min t0 = 1149인 코어 BRIR을 셰이핑한다.
 
-    layout을 생략하면 omniphony-32ch다. t0s를 생략하면 채널별 두 귀 onset 중 이른 값을 쓴다.
+    layout을 생략하면 standard-32ch다. t0s를 생략하면 채널별 두 귀 onset 중 이른 값을 쓴다.
     early_modes(채널 -> shift/ceil/synthetic)를 생략하면, layout과 noise_floor_info도 없을 때는
     천장=ceil, 나머지=shift이고, 그 밖에는 자동 판정한다.
     canonical_input은 입력이 정규화(리샘플, 이동, 패딩) 없이 들어온 경우 참이다.
     """
     cfg = ShapeConfig() if config is None else config
     auto_early = layout is not None or noise_floor_info is not None
-    layout = layouts.BUILTIN_LAYOUTS["omniphony-32ch"] if layout is None else layout
+    layout = layouts.BUILTIN_LAYOUTS["standard-32ch"] if layout is None else layout
     x = np.array(x_48k, dtype=np.float64, order="C")  # 호출자 배열은 건드리지 않는다
     if x.shape != (N, layout.n_channels):
         raise ValueError(f"입력 shape은 ({N}, {layout.n_channels})여야 합니다: {x.shape}")

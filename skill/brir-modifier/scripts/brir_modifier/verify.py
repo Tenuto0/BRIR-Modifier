@@ -190,28 +190,6 @@ def _burst_ok(result, y):
     return ok
 
 
-def _tail_cut(ir, floor_db=90.0):
-    """Omniphony brir.rs의 Schroeder 역적분 꼬리 절단."""
-    p = ir.astype(np.float64) ** 2
-    total = float(p.sum())
-    if total <= 0.0:
-        return 0
-    over = np.nonzero(np.cumsum(p[::-1]) > total * 10.0 ** (-floor_db / 10.0))[0]
-    return len(ir) - int(over[0]) if len(over) else 1
-
-
-def loader_gain_db(plan, y):
-    """Omniphony 로더의 직접음 128샘플 정규화 게인(dB)."""
-    es = []
-    for c in plan.active:
-        p = plan.pair(y, c)
-        keep = min(max(_tail_cut(p[:, 0]), _tail_cut(p[:, 1])) + ms(5), 2 * FS)
-        z = p[:keep]
-        t = min(core.onset(z[:, 0]), core.onset(z[:, 1]))
-        es.append(np.sum(z[t:t + 128] ** 2) / 2)
-    return -db(np.mean(es))
-
-
 def _k_level_db(plan, y):
     return db(np.mean([np.sum(sosfilt(K_SOS, plan.pair(y, c), axis=0) ** 2) for c in plan.ground]))
 
@@ -362,7 +340,7 @@ def verify(result, progress=None):
         tgt["phantom_late_ic"] = float(np.abs(pic - tic)[core.IC_HI].max()) <= 0.15
         tgt["phantom_early_ic"] = early_ic < 0.75
 
-    # ---- 첨도(참고), 클릭/스네어, 로더 게인
+    # ---- 첨도(참고), 클릭/스네어, 권장 게인
     k_hi, k_250 = [], []
     for c in active:
         t0, unit = t0s[c], result.rendered[c]["unit"]
@@ -374,11 +352,8 @@ def verify(result, progress=None):
 
     log("  클릭/스네어, 게인 검증")
     tgt["burst_no_clip"] = _burst_ok(result, y)
-    g_in, g_out = loader_gain_db(plan, x), loader_gain_db(plan, y)
-    tgt["loader_gain"] = abs(g_out - g_in) <= 0.3
     level_in, level_out = _k_level_db(plan, x), _k_level_db(plan, y)
-    gain = {"omniphony_loader_gain_db": (level_in + g_in) - (level_out + g_out),
-            "raw_convolver_gain_db": level_in - level_out}
+    gain = {"raw_convolver_gain_db": level_in - level_out}
 
     checks = {name: {k: bool(v) for k, v in group.items()}
               for name, group in (("invariant", inv), ("target", tgt), ("advisory", adv))}

@@ -117,7 +117,7 @@ E(t0+50 ms~)   = D * 10^(late_db/10)
 | 분류 | 항목 |
 | --- | --- |
 | `invariant` | `format`, `finite`, `silent_zero`, `tail_zero`, `lfe_consistency`, `direct_preserved` |
-| `target` | 직접음 보존·ILD·ITD, 초기반사 자기상관·상호상관·IC·ILD·리플, 구간 에너지, DRR/C50/C80, 플래토 구간비, 500 ms ETC(200 Hz HPF), 전이 40~65 ms, 스펙트럼, 총 ILD, 후기 IC, 팬텀, 클립, 로더 게인 |
+| `target` | 직접음 보존·ILD·ITD, 초기반사 자기상관·상호상관·IC·ILD·리플, 구간 에너지, DRR/C50/C80, 플래토 구간비, 500 ms ETC(200 Hz HPF), 전이 40~65 ms, 스펙트럼, 총 ILD, 후기 IC, 팬텀, 클립 |
 | `advisory` | `etc_500ms_median_broadband`, `kurtosis_hi`, `kurtosis_250_mean`, `tot_ild_pair_clamped` |
 
 - 기본 프로필이 아니면 DRR/C50/C80 하한과 정점 한계가 설정에 맞춰 이동하고, `etc_500ms_median_200hz`는 `advisory`가 된다.
@@ -130,7 +130,6 @@ E(t0+50 ms~)   = D * 10^(late_db/10)
 `recommended_gain`은 지상 채널의 K-가중 에너지를 원본과 맞추는 값(dB)이다.
 
 - `raw_convolver_gain_db`: 컨볼버가 IR을 그대로 쓸 때
-- `omniphony_loader_gain_db`: Omniphony의 직접음 128샘플 정규화까지 반영한 값
 
 ## 알려진 특성과 한계
 
@@ -144,6 +143,6 @@ E(t0+50 ms~)   = D * 10^(late_db/10)
 
 ## 검증 상태
 
-- 승인 기준(9.1.4 Omniphony 32ch, 13채널 실측 BRIR, 48 kHz, `min t0 = 23.94 ms`, 2.055 s): 핵심 함수 `run_core`의 결과가 승인 WAV와 `np.array_equal = True`.
+- 승인 기준(9.1.4 표준 32ch, 13채널 실측 BRIR, 48 kHz, `min t0 = 23.94 ms`, 2.055 s): 핵심 함수 `run_core`의 결과가 승인 WAV와 `np.array_equal = True`.
 - 합성 입력 범용 테스트 10종 통과(형식, 유한성, 리샘플 이득, 결정론성, 폴백 등).
 - **기준 외 실측 BRIR과 `synthetic` 폴백의 청감은 실청 미확인.**

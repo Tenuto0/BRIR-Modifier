@@ -1,13 +1,13 @@
 ---
 name: brir-modifier
-description: BRIR(바이노럴 룸 임펄스 응답, binaural room impulse response)을 홀 음향으로 셰이핑한다. 원본 초기반사 이식(early reflections), 방 모드 없는 후기 잔향(modal-free late reverb), 공간감, 거리감, 200 ms 평탄 + T=0.72 s 지수 감쇠. Omniphony, HeSuVi, Impulcifer용 다채널 BRIR/HRIR WAV를 변환·진단·튜닝해 달라는 요청에 사용.
+description: BRIR(바이노럴 룸 임펄스 응답, binaural room impulse response)을 홀 음향으로 셰이핑한다. 원본 초기반사 이식(early reflections), 방 모드 없는 후기 잔향(modal-free late reverb), 공간감, 거리감, 200 ms 평탄 + T=0.72 s 지수 감쇠. HeSuVi, Impulcifer 등 다채널 BRIR/HRIR WAV를 변환·진단·튜닝해 달라는 요청에 사용.
 ---
 
 # BRIR Modifier
 
 다채널 BRIR의 직접음은 살리고, 초기반사를 `t0+20 ms` 뒤로 옮기고, 후기 잔향을 새로 합성한다. `t0`는 채널별 직접음 도착 시각이다. 아래 명령은 모두 이 스킬 폴더에서 실행한다.
 
-**검증 범위:** 승인 기준은 9.1.4 Omniphony 32ch 입력 하나뿐이다. **그 밖의 입력(다른 사람의 실측 BRIR 포함)과 `synthetic` 폴백은 실청 미확인**이다. 결과를 보고할 때 이 사실을 반드시 알린다.
+**검증 범위:** 승인 기준은 9.1.4 표준 32ch 입력 하나뿐이다. **그 밖의 입력(다른 사람의 실측 BRIR 포함)과 `synthetic` 폴백은 실청 미확인**이다. 결과를 보고할 때 이 사실을 반드시 알린다.
 
 ## 1. 환경 확인
 
@@ -80,10 +80,8 @@ python scripts/modify_brir.py <입력> <출력.wav> [--layout <이름|json>] [--
 
 1. 바꾼 파라미터(없으면 "기본값")
 2. `invariant` / `target` / `advisory` 결과
-3. 권장 게인 `recommended_gain`: `omniphony_loader_gain_db`(Omniphony), `raw_convolver_gain_db`(일반 컨볼버)
-4. Omniphony 사용 시 `Hybrid room`과 앰비소닉 센드 끄기
-5. Omniphony에서 16/32트랙이 아닌 출력은 사이드카를 바꿔야 함([layouts.md](references/layouts.md#omniphony에서-출력-읽기))
-6. "기준 9.1.4 외 입력과 `synthetic` 폴백은 실청 미확인"
+3. 권장 게인 `recommended_gain.raw_convolver_gain_db` (원본과 음량을 맞추는 컨볼버 게인)
+4. "기준 9.1.4 외 입력과 `synthetic` 폴백은 실청 미확인"
 
 ## 참고 문서
 

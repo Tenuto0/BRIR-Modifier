@@ -50,7 +50,7 @@ python scripts/modify_brir.py <입력.wav> --inspect
 ### 2. 변환
 
 ```bash
-# Omniphony 32ch / 16ch, HeSuVi(Impulcifer) 14ch / 30ch: 자동 인식
+# 표준 32ch / 7.1 16ch, HeSuVi(Impulcifer) 14ch / 30ch: 자동 인식
 python scripts/modify_brir.py <입력.wav> <출력.wav>
 
 # 5.1 (12트랙)
@@ -82,10 +82,7 @@ python scripts/modify_brir.py <입력.wav> <출력.wav> --layout <배치.json>
 | `early_modes` | 채널별 초기반사 방식 |
 | `recommended_gain` | 원본과 음량을 맞추는 게인(dB) |
 
-- Omniphony: `omniphony_loader_gain_db` 적용. **`Hybrid room`과 앰비소닉 센드를 끄세요.**
 - HeSuVi / Equalizer APO / 일반 컨볼버: `raw_convolver_gain_db` 적용.
-
-**Omniphony 주의:** 16/32트랙이 아닌 출력에는 `<출력.wav>.channels.txt`가 생기는데, Omniphony가 요구하는 형식과 달라 그대로 두면 로드에 실패합니다. [바꾸는 방법](skill/brir-modifier/references/layouts.md#omniphony에서-출력-읽기)을 따르세요.
 
 종료 코드: `0` 합격, `1` 오류(출력 없음), `2` 검증 미달(출력은 있음). 명령행 인자 오류도 `2`입니다.
 
@@ -152,7 +149,7 @@ PC와 설정에 따라 달라집니다. 다른 조합은 재지 않았습니다.
 
 | 항목 | 상태 |
 | --- | --- |
-| 9.1.4 Omniphony 32ch, 13채널 실측 BRIR (48 kHz, `min t0 = 23.94 ms`, 2.055 s) | 핵심 처리 함수의 결과가 승인 WAV와 비트 일치(`np.array_equal = True`) |
+| 9.1.4 표준 32ch, 13채널 실측 BRIR (48 kHz, `min t0 = 23.94 ms`, 2.055 s) | 핵심 처리 함수의 결과가 승인 WAV와 비트 일치(`np.array_equal = True`) |
 | 합성 입력 범용 케이스 10종 | 자동 검증 통과(형식, 유한성, 리샘플 이득, 결정론성, 폴백 등) |
 | 다른 사람의 실측 BRIR | **실청 미확인** |
 | `synthetic` 폴백 | **실청 미확인** |
