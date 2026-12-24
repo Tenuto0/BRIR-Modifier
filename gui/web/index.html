@@ -3,170 +3,209 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#131416">
   <title>BRIR Modifier</title>
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <header class="top">
-    <div class="row">
-      <h1>BRIR Modifier</h1>
-      <span id="app-version" class="muted" hidden></span>
+<div class="app">
+
+  <nav class="rail" aria-label="처리 순서">
+    <div class="brand">BRIR Modifier</div>
+    <div class="flow">
+      <button type="button" class="node end" data-go="input" aria-label="입력 파일">
+        <span class="dot"></span><b id="rail-in">파일 없음</b>
+      </button>
+      <button type="button" class="node" data-go="input" data-node="input">
+        <span class="dot"></span><span><b>입력</b><small id="rail-input"></small></span><i id="rail-input-ms"></i>
+      </button>
+      <button type="button" class="node" data-go="shape" data-node="shape">
+        <span class="dot"></span><span><b>잔향</b><small id="rail-shape"></small></span><i id="rail-shape-ms"></i>
+      </button>
+      <button type="button" class="node" data-go="output" data-node="output">
+        <span class="dot"></span><span><b>출력</b><small id="rail-output"></small></span><i></i>
+      </button>
+      <button type="button" class="node end" data-go="output" aria-label="출력 파일">
+        <span class="dot"></span><b id="rail-out">경로 없음</b>
+      </button>
     </div>
-    <div class="top-actions">
-      <div class="row" role="group" aria-label="테마">
-        <button type="button" class="text" data-theme-choice="light" aria-pressed="false">라이트</button>
-        <button type="button" class="text" data-theme-choice="dark" aria-pressed="false">다크</button>
-        <button type="button" class="text" data-theme-choice="system" aria-pressed="true">시스템</button>
+    <div class="rail-foot">
+      <button type="button" class="btn quiet" data-go="settings" data-node="settings">설정</button>
+      <span id="app-version" class="faint" hidden></span>
+    </div>
+  </nav>
+
+  <main id="main">
+    <div id="notice" class="notice" role="alert" hidden>
+      <span id="notice-text"></span>
+      <button type="button" class="btn quiet small" id="notice-close">닫기</button>
+    </div>
+
+    <section class="page" data-page="input" aria-labelledby="h-input">
+      <div class="head"><h1 id="h-input">입력</h1></div>
+      <div class="bar">
+        <input type="text" class="field" id="input-path" aria-label="입력 WAV 파일 또는 폴더 경로"
+          placeholder="WAV 파일 또는 폴더 경로" spellcheck="false" autocomplete="off">
+        <button type="button" class="btn dialog-button" id="pick-dir">폴더 선택</button>
+        <button type="button" class="btn dialog-button" id="pick-file">파일 선택</button>
       </div>
-      <div class="row">
-        <button type="button" id="config-load">설정 불러오기</button>
-        <button type="button" id="config-save">설정 저장</button>
-        <input type="file" id="config-file" accept=".json" hidden>
+      <div class="bar options">
+        <label for="layout">레이아웃</label>
+        <span class="select"><select id="layout"><option value="auto">자동</option></select></span>
+        <label for="early-mode">초기 반사 방식</label>
+        <span class="select"><select id="early-mode">
+          <option value="auto">자동</option>
+          <option value="shift">shift</option>
+          <option value="ceil">ceil</option>
+          <option value="synthetic">synthetic</option>
+        </select></span>
+        <button type="button" class="btn quiet push" id="reinspect">다시 진단</button>
       </div>
-    </div>
-  </header>
+      <div id="layout-custom" class="bar" hidden>
+        <input type="text" class="field" id="layout-path" aria-label="레이아웃 JSON 경로"
+          placeholder="레이아웃 JSON 경로" spellcheck="false" autocomplete="off">
+        <button type="button" class="btn dialog-button" id="pick-layout">JSON 선택</button>
+      </div>
 
-  <p id="notice" class="banner err" role="alert" hidden></p>
+      <div id="swap-banner" class="alert" hidden>
+        <p><strong>좌우 트랙이 뒤바뀐 것으로 보입니다.</strong> <span id="swap-list"></span></p>
+        <div id="swap-alternatives" class="bar" hidden></div>
+        <label class="check"><input type="checkbox" id="swap-ok"> 트랙 배치를 확인했습니다</label>
+      </div>
 
-  <main class="layout">
-    <div class="col">
-      <section class="card" id="card-input" aria-labelledby="h-input">
-        <h2 id="h-input">입력</h2>
-        <label for="input-path">입력 WAV 파일 또는 폴더 경로</label>
-        <input type="text" id="input-path" spellcheck="false" autocomplete="off">
-        <div class="row">
-          <button type="button" id="pick-file" class="dialog-button">파일 선택</button>
-          <button type="button" id="pick-dir" class="dialog-button">폴더 선택</button>
-          <button type="button" id="reinspect" class="text">다시 진단</button>
+      <p id="inspect-status" class="status" role="status"></p>
+      <div id="layout-hint" class="bar candidates" hidden></div>
+
+      <div id="inspect-body" hidden>
+        <p id="inspect-summary" class="summary"></p>
+        <table class="speakers">
+          <thead><tr>
+            <th scope="col">스피커</th><th scope="col">각도</th><th scope="col">트랙</th>
+            <th scope="col">직접음</th><th scope="col">초기 반사</th>
+          </tr></thead>
+          <tbody id="speakers"></tbody>
+        </table>
+        <div id="inspect-notes" class="notes" hidden></div>
+      </div>
+    </section>
+
+    <section class="page fill" data-page="shape" aria-labelledby="h-shape" hidden>
+      <div class="head">
+        <h1 id="h-shape">잔향</h1>
+        <div class="bar">
+          <button type="button" class="btn quiet" id="config-load">불러오기</button>
+          <button type="button" class="btn quiet" id="config-save">저장</button>
+          <button type="button" class="btn" id="reset-shape">기본값</button>
+          <input type="file" id="config-file" accept=".json" hidden>
         </div>
-
-        <label for="layout">레이아웃 (layout)</label>
-        <select id="layout">
-          <option value="auto">auto (자동)</option>
-        </select>
-        <div id="layout-custom" class="stack" hidden>
-          <label for="layout-path">레이아웃 JSON 경로</label>
-          <input type="text" id="layout-path" spellcheck="false" autocomplete="off">
-          <div class="row"><button type="button" id="pick-layout" class="dialog-button">JSON 선택</button></div>
-        </div>
-        <p id="layout-hint" class="banner warn" hidden></p>
-
-        <p id="inspect-status" class="muted" role="status"></p>
-        <dl id="inspect-summary" class="summary" hidden></dl>
-        <div id="inspect-notes" class="stack caption" hidden></div>
-
-        <div id="swap-banner" class="banner warn" hidden>
-          <strong>좌우 트랙이 뒤바뀐 것으로 보입니다</strong>
-          <ul id="swap-list"></ul>
-          <div id="swap-alternatives" class="row" hidden></div>
-          <label class="check"><input type="checkbox" id="swap-ok"> 트랙 배치를 확인했습니다</label>
-        </div>
-      </section>
-
-      <section class="card" id="card-sound" aria-labelledby="h-sound">
-        <h2 id="h-sound">소리 조절</h2>
-        <div class="row between">
-          <span class="badge">20 ms 고정 (ITDG)</span>
-          <button type="button" id="reset-all" disabled>전체 기본값</button>
-        </div>
-        <label for="profile">프리셋</label>
-        <select id="profile">
-          <option value="default">기본값</option>
-          <option value="custom" disabled>사용자 지정</option>
-        </select>
-        <p class="caption">추천 범위: 초기 반사 -7~-3 dB, 후기 -10~-4 dB, 평탄 150~250 ms, 감쇠 0.5~1.0 s</p>
-        <div id="sliders"></div>
-
-        <details id="advanced">
-          <summary>고급 옵션</summary>
-          <div class="stack">
-            <label for="early-mode">초기 반사 방식 (early_mode)</label>
-            <select id="early-mode">
-              <option value="auto">auto</option>
-              <option value="shift">shift</option>
-              <option value="ceil">ceil</option>
-              <option value="synthetic">synthetic</option>
-            </select>
-            <label for="head">앞부분 처리 (head)</label>
-            <select id="head">
-              <option value="trim">trim</option>
-              <option value="full">full</option>
-            </select>
-            <label for="seed-preset">시드 탐색 (preset)</label>
-            <select id="seed-preset">
-              <option value="quality">quality</option>
-              <option value="fast">fast</option>
-              <option value="custom" disabled>사용자 지정</option>
-            </select>
-            <label for="workers">병렬 프로세스 수 (workers)</label>
-            <input type="number" id="workers" min="1" step="1">
-            <p id="hidden-info" class="caption" hidden></p>
-          </div>
-        </details>
-      </section>
-    </div>
-
-    <div class="col">
-      <section class="card" id="card-graph" aria-labelledby="h-graph">
-        <h2 id="h-graph">설계 목표 곡선</h2>
-        <p class="caption">직접음 대비 dB / 1 ms</p>
-        <svg id="graph" role="img" aria-label="시간에 따른 설계 목표 에너지 곡선"></svg>
-        <ul class="legend">
-          <li><span class="swatch current"></span>현재</li>
-          <li><span class="swatch default"></span>기본값</li>
-          <li><span class="swatch low"></span>저역 목표(개략)</li>
-        </ul>
-        <p id="preview-error" class="banner err" hidden></p>
-      </section>
-
-      <section class="card" id="card-output" aria-labelledby="h-output">
-        <h2 id="h-output">출력·실행</h2>
-        <label for="output-path">출력 WAV 경로</label>
-        <input type="text" id="output-path" spellcheck="false" autocomplete="off">
-        <div class="row"><button type="button" id="pick-output" class="dialog-button">위치 변경</button></div>
-        <button type="button" id="run" class="primary wide" disabled>변환</button>
-        <button type="button" id="cancel" class="outline wide" hidden>취소</button>
-        <p id="run-reason" class="muted" role="status"></p>
-        <div id="progress" class="stack" hidden>
-          <ol id="stages" class="stages">
-            <li>분석</li>
-            <li>잔향 합성</li>
-            <li>초기 반사</li>
-            <li>음색 보정</li>
-            <li>검증</li>
-          </ol>
-          <p id="elapsed" class="muted"></p>
-          <details>
-            <summary>로그</summary>
-            <pre id="log" tabindex="0"></pre>
-          </details>
-        </div>
-      </section>
-
-      <section class="card" id="card-result" aria-labelledby="h-result">
-        <h2 id="h-result">결과</h2>
-        <div aria-live="polite" class="stack">
-          <p id="result-empty" class="muted">아직 결과가 없습니다.</p>
-          <p><span id="result-badge" class="badge" hidden></span></p>
-          <p id="result-error" class="banner err" hidden></p>
-          <div id="result-body" class="stack" hidden>
-            <div>
-              <p class="caption">권장 게인 (raw_convolver_gain_db)</p>
-              <div class="row between">
-                <span id="gain" class="gain"></span>
-                <button type="button" id="copy-gain">복사</button>
-              </div>
-            </div>
-            <p id="result-path" class="caption path"></p>
-            <div class="row"><button type="button" id="reveal">폴더 열기</button></div>
-            <dl id="result-checks" class="summary"></dl>
-            <p id="result-synthetic" class="banner warn" hidden></p>
+      </div>
+      <div class="graph">
+        <div class="graph-bar">
+          <span class="key current">현재 목표</span>
+          <span class="key default">기본값</span>
+          <span class="key low">저역(개략)</span>
+          <div class="seg push" role="group" aria-label="시간 범위">
+            <button type="button" data-span="250" aria-pressed="false">250 ms</button>
+            <button type="button" data-span="1000" aria-pressed="true">1 s</button>
           </div>
         </div>
-        <p class="caption footnote">기준 9.1.4 외 입력과 synthetic 폴백은 실청 미확인입니다.</p>
-      </section>
-    </div>
+        <div class="plot"><svg id="graph" role="img" aria-label="시간에 따른 설계 목표 에너지. 직접음 대비 dB, 1 ms당"></svg></div>
+      </div>
+      <p id="preview-error" class="status err" role="alert" hidden></p>
+      <div class="controls">
+        <div id="sliders-level"></div>
+        <div id="sliders-time"></div>
+      </div>
+      <p class="faint hint">직접음 대비 dB, 1 ms당. 슬라이더에 따로 표시한 구간은 추천 범위입니다. 두 번 누르면 기본값으로 돌아갑니다.</p>
+    </section>
+
+    <section class="page fill" data-page="output" aria-labelledby="h-output" hidden>
+      <div class="head">
+        <h1 id="h-output">출력</h1>
+        <button type="button" class="btn quiet" id="reveal" hidden>폴더 열기</button>
+      </div>
+      <div class="bar">
+        <input type="text" class="field" id="output-path" aria-label="출력 WAV 경로"
+          placeholder="출력 WAV 경로" spellcheck="false" autocomplete="off">
+        <button type="button" class="btn dialog-button" id="pick-output">위치 변경</button>
+      </div>
+      <div class="bar options">
+        <label for="head">앞부분 처리</label>
+        <span class="select wide"><select id="head">
+          <option value="trim">trim: 입력 수준으로 앞 지연 정리</option>
+          <option value="full">full: 직접음을 23.94 ms에 유지</option>
+        </select></span>
+      </div>
+
+      <div aria-live="polite">
+        <h2>결과</h2>
+        <p id="result-verdict" class="verdict"></p>
+        <p id="result-error" class="status err" hidden></p>
+        <div id="result-body" hidden>
+          <dl id="result-checks" class="kv"></dl>
+          <div id="result-notes" class="notes" hidden></div>
+        </div>
+      </div>
+      <h2 id="h-log" hidden>로그</h2>
+      <pre id="log" class="log" tabindex="0" aria-labelledby="h-log" hidden></pre>
+    </section>
+
+    <section class="page" data-page="settings" aria-labelledby="h-settings" hidden>
+      <div class="head"><h1 id="h-settings">설정</h1></div>
+      <div class="narrow">
+        <div class="set">
+          <div><label for="seed-preset">시드 탐색</label>
+            <p class="faint">fast는 후보를 줄여 빨리 끝나지만 결과가 quality와 달라집니다</p></div>
+          <span class="select"><select id="seed-preset">
+            <option value="quality">quality</option>
+            <option value="fast">fast</option>
+            <option value="custom" disabled>사용자 지정</option>
+          </select></span>
+        </div>
+        <div class="set">
+          <div><label for="workers">병렬 프로세스 수</label><p id="workers-hint" class="faint"></p></div>
+          <span class="cap"><input type="number" id="workers" min="1" step="1"></span>
+        </div>
+        <div class="set">
+          <div>화면 테마</div>
+          <div class="seg" role="group" aria-label="화면 테마">
+            <button type="button" data-theme-choice="dark" aria-pressed="true">어둡게</button>
+            <button type="button" data-theme-choice="light" aria-pressed="false">밝게</button>
+            <button type="button" data-theme-choice="system" aria-pressed="false">시스템</button>
+          </div>
+        </div>
+        <div class="set">
+          <div>모든 값 초기화<p class="faint">잔향 값과 계산 설정을 함께 되돌립니다</p></div>
+          <button type="button" class="btn" id="reset-all">전체 기본값</button>
+        </div>
+        <p id="hidden-info" class="faint hint" hidden></p>
+        <p class="faint hint">기준 9.1.4 외의 입력과 synthetic 폴백은 아직 실제 청취로 확인하지 않았습니다.</p>
+      </div>
+    </section>
   </main>
+
+  <footer class="transport">
+    <div class="run-slot">
+      <button type="button" id="run" class="run" disabled><i></i><span>변환</span></button>
+      <button type="button" id="cancel" class="run is-active" hidden><i></i><span>취소</span></button>
+    </div>
+    <div class="progress">
+      <div class="progress-line">
+        <button type="button" id="run-status" class="run-status"></button>
+        <span id="elapsed"></span>
+      </div>
+      <ol id="stages" class="stages" aria-label="변환 단계">
+        <li>분석</li><li>잔향 합성</li><li>초기 반사</li><li>음색 보정</li><li>검증</li>
+      </ol>
+    </div>
+    <div id="gain-box" class="gain-box" hidden>
+      <span class="faint" data-tip="raw_convolver_gain_db">권장 게인</span>
+      <span id="gain" class="gain"></span>
+      <button type="button" class="btn" id="copy-gain">복사</button>
+    </div>
+  </footer>
+</div>
+<div id="tip" class="tip" role="tooltip" hidden></div>
 </body>
 </html>

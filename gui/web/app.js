@@ -3,18 +3,20 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const CUSTOM = "__custom__";
+  // good: 추천 범위. 슬라이더 홈에 밝게 표시한다
   const SLIDERS = [
-    { key: "early_db", name: "초기 반사", help: "20~50 ms 반사음의 양", step: 0.1, digits: 1, unit: "dB" },
-    { key: "late_db", name: "후기 잔향", help: "50 ms 이후 울림의 양", step: 0.1, digits: 1, unit: "dB" },
-    { key: "low_rel_db", name: "저역 잔향", help: "중역 대비 저역 울림", step: 0.1, digits: 1, unit: "dB" },
-    { key: "plateau_ms", name: "평탄 구간", help: "잔향이 유지되는 시간", step: 1, digits: 0, unit: "ms" },
-    { key: "decay_t", name: "감쇠 시간", help: "클수록 천천히 사라짐", step: 0.01, digits: 2, unit: "s" },
+    { key: "early_db", group: "level", name: "초기 반사", help: "20~50 ms 반사음의 양", good: [-7, -3], step: 0.1, digits: 1, unit: "dB" },
+    { key: "late_db", group: "level", name: "후기 잔향", help: "50 ms 이후 울림의 양", good: [-10, -4], step: 0.1, digits: 1, unit: "dB" },
+    { key: "low_rel_db", group: "level", name: "저역 잔향", help: "중역 대비 저역 울림", step: 0.1, digits: 1, unit: "dB" },
+    { key: "plateau_ms", group: "time", name: "평탄 구간", help: "잔향이 유지되는 시간", good: [150, 250], step: 1, digits: 0, unit: "ms" },
+    { key: "decay_t", group: "time", name: "감쇠 시간", help: "클수록 천천히 사라짐", good: [0.5, 1], step: 0.01, digits: 2, unit: "s" },
   ];
+  const THEME_COLORS = { dark: "#131416", light: "#f6f7f8" };
   const STAGES = ["분석", "잔향 합성", "초기 반사", "음색 보정", "검증"];
   const VERDICTS = {
     pass: ["합격", "pass"],
     target_miss: ["일부 목표 미달", "warn"],
-    unusable: ["사용하지 마세요", "err"],
+    unusable: ["필수 검사 실패: 사용하지 마세요", "err"],
   };
 
   // ---------------------------------------------------------------- 토큰과 API
@@ -54,6 +56,9 @@
     runError: "",
     submitting: false,
     dialogOpen: false,
+    page: "input",
+    span: 1000,
+    speakersKey: "",
   };
 
   const busy = () => app.server.status === "running" || app.server.status === "committing";
@@ -71,8 +76,72 @@
   }
 
   function showNotice(message) {
-    $("notice").textContent = message;
+    $("notice-text").textContent = message;
     $("notice").hidden = !message;
+  }
+
+  const dirName = (path) => path.replace(/[\\/][^\\/]*$/, "");
+  const baseName = (path) => path.replace(/[\\/]+$/, "").replace(/^.*[\\/]/, "");
+  const minus = (text) => text.replace("-", "\u2212");
+  const signed = (value, digits, unit = "dB") => {
+    const text = value.toFixed(digits);
+    if (Number(text) === 0) return `${(0).toFixed(digits)} ${unit}`;
+    return `${value > 0 ? "+" : ""}${minus(text)} ${unit}`;
+  };
+
+  // ---------------------------------------------------------------- 페이지와 레일
+  function go(page) {
+    app.page = page;
+    for (const section of document.querySelectorAll("[data-page]")) section.hidden = section.dataset.page !== page;
+    for (const node of document.querySelectorAll("[data-node]")) {
+      const active = node.dataset.node === page;
+      node.classList.toggle("is-active", active);
+      if (active) node.setAttribute("aria-current", "page");
+      else node.removeAttribute("aria-current");
+    }
+    $("main").scrollTop = 0;
+    if (page === "shape") drawGraph();
+    if (page === "output") $("log").scrollTop = $("log").scrollHeight;
+  }
+
+  function setNode(name, detail, tone) {
+    const node = document.querySelector(`.node[data-node="${name}"]`);
+    $(`rail-${name}`).textContent = detail;
+    for (const item of ["on", "warn", "err"]) node.classList.toggle(`is-${item}`, item === tone);
+  }
+
+  function setEnd(id, path, empty) {
+    $(id).textContent = path ? baseName(path) : empty;
+    $(id).parentElement.title = path;
+    $(id).parentElement.classList.toggle("is-on", Boolean(path));
+  }
+
+  function renderRail() {
+    const current = currentInspect();
+    const failed = app.inspect.error || (current && current.status === "failed");
+    const result = current && current.status === "done" ? current.result : null;
+    setEnd("rail-in", inputPath(), "파일 없음");
+    setEnd("rail-out", outputPath(), "경로 없음");
+    if (!inputPath()) setNode("input", "파일을 선택하세요", "");
+    else if (failed) setNode("input", "진단 실패", "err");
+    else if (!result) setNode("input", "진단 중", "");
+    else if (result.track_swap_violations.length && !app.polarityOk) setNode("input", "트랙 배치 확인 필요", "warn");
+    else setNode("input", `스피커 ${result.active.length}개`, "on");
+    const onsets = result ? Object.values(result.t0_ms) : [];
+    $("rail-input-ms").textContent = onsets.length ? `${Math.min(...onsets).toFixed(1)} ms` : "";
+
+    const isDefault = SLIDERS.every(({ key }) => app.config[key] === app.boot.defaults[key]);
+    if (app.previewError) setNode("shape", "설정 오류", "err");
+    else setNode("shape", isDefault ? "기본값" : "사용자 지정", "on");
+    $("rail-shape-ms").textContent = `${app.config.decay_t.toFixed(2)} s`;
+
+    const { status, result: output } = app.server;
+    if (busy()) setNode("output", "변환 중", "on");
+    else if (status === "done") {
+      const [label, tone] = VERDICTS[output.verdict];
+      setNode("output", output.verdict === "unusable" ? "필수 검사 실패" : label, tone === "pass" ? "on" : tone);
+    } else if (status === "failed") setNode("output", "실행 실패", "err");
+    else setNode("output", status === "cancelled" ? "취소됨" : "아직 변환하지 않음", "");
   }
 
   // ---------------------------------------------------------------- 진단
@@ -120,12 +189,6 @@
     return signature() === app.inspect.signature ? server : null;
   }
 
-  function summaryRows(list, rows) {
-    list.replaceChildren(...rows.flatMap(([term, text]) => [
-      element("dt", { textContent: term }), element("dd", { textContent: text }),
-    ]));
-  }
-
   function renderAlternatives(names) {
     const box = $("swap-alternatives");
     box.hidden = !names.length;
@@ -134,16 +197,51 @@
     if (box.dataset.key === key) return;
     box.dataset.key = key;
     box.replaceChildren(...(names.length ? [
-      element("span", { textContent: "트랙 수로만 추정한 배치입니다. 다른 배치일 수 있습니다." }),
-      ...names.map((name) => {
-        const button = element("button", { type: "button", textContent: `${name}(으)로 전환` });
-        button.addEventListener("click", () => {
-          $("layout").value = name;
-          layoutChanged();
-        });
-        return button;
-      }),
+      element("span", { textContent: "트랙 수로만 추정한 배치입니다. 다른 배치:" }),
+      ...names.map(layoutButton),
     ] : []));
+  }
+
+  function layoutButton(name) {
+    const button = element("button", { type: "button", className: "btn small", textContent: name });
+    button.addEventListener("click", () => {
+      $("layout").value = name;
+      layoutChanged();
+    });
+    return button;
+  }
+
+  function renderCandidates(names) {
+    const box = $("layout-hint");
+    box.hidden = !names.length;
+    const key = names.join(",");
+    if (box.dataset.key === key) return;
+    box.dataset.key = key;
+    box.replaceChildren(element("span", { className: "faint", textContent: "트랙 수가 맞는 레이아웃:" }),
+      ...names.map(layoutButton));
+  }
+
+  function angleText({ role, az, el }) {
+    if (role === "lfe") return "서브우퍼";
+    const side = az === 0 ? "0°" : Math.abs(az) === 180 ? "180°" : `${Math.abs(az)}° ${az < 0 ? "L" : "R"}`;
+    return el ? `${side} · ${minus(String(el))}° ${el > 0 ? "위" : "아래"}` : side;
+  }
+
+  function renderSpeakers(id, result) {
+    if (app.speakersKey === id) return;
+    app.speakersKey = id;
+    $("speakers").replaceChildren(...result.layout.speakers.map((speaker) => {
+      const active = result.active.includes(speaker.name);
+      const mode = result.early.modes[speaker.name];
+      const onset = result.t0_ms[speaker.name];
+      const idle = speaker.role === "lfe" ? `LFE: ${result.lfe.lfe_mode}` : "신호 없음";
+      return element("tr", { className: active ? "" : "is-off" },
+        element("td", { textContent: speaker.name }),
+        element("td", { textContent: angleText(speaker) }),
+        element("td", { textContent: `${speaker.left + 1}, ${speaker.right + 1}` }),
+        element("td", { textContent: onset == null ? "" : `${onset.toFixed(2)} ms` }),
+        element("td", { className: mode === "synthetic" ? "warn" : "", textContent: mode || (active ? "" : idle) }));
+    }));
   }
 
   function renderInspect() {
@@ -153,28 +251,20 @@
     if (inputPath()) {
       if (app.inspect.error) status = `진단 실패: ${app.inspect.error}`;
       else if (current && current.status === "failed") status = `진단 실패: ${current.error}`;
-      else if (done) status = "진단 완료";
+      else if (done) status = "";
       else if (app.inspect.pending || app.inspect.id) status = "진단 중…";
     }
+    else status = "WAV 파일이나 폴더를 선택하면 트랙 배치와 스피커별 직접음 위치를 자동으로 진단합니다.";
     $("inspect-status").textContent = status;
+    $("inspect-status").classList.toggle("err", status.startsWith("진단 실패"));
+    $("reinspect").disabled = !inputPath();
 
     const candidates = current && current.status === "failed" ? current.layout_candidates : [];
-    $("layout-hint").hidden = !candidates.length;
-    $("layout-hint").textContent = candidates.length
-      ? `이 트랙 수에 맞는 레이아웃을 직접 선택하세요: ${candidates.join(", ")}` : "";
-    for (const option of $("layout").options) {
-      const info = app.boot && app.boot.layouts.find((item) => item.name === option.value);
-      if (!info) continue;
-      const mark = candidates.includes(info.name) ? "● 후보: " : "";
-      const text = `${mark}${info.name} (${info.n_channels}ch)`;
-      if (option.textContent !== text) option.textContent = text;
-    }
-
-    $("inspect-summary").hidden = !done;
+    renderCandidates(candidates);
+    $("inspect-body").hidden = !done;
     const violations = done ? current.result.track_swap_violations : [];
     $("swap-banner").hidden = !violations.length;
-    $("swap-list").replaceChildren(...violations.map((v) =>
-      element("li", { textContent: `${v.channel} (${v.reasons.join(", ")})` })));
+    $("swap-list").textContent = violations.map((v) => `${v.channel} (${v.reasons.join(", ")})`).join(", ");
     renderAlternatives(violations.length ? current.result.alternative_layouts || [] : []);
     const notes = (done && current.result.notes) || [];
     $("inspect-notes").hidden = !notes.length;
@@ -182,34 +272,46 @@
     if (!done) return;
 
     const result = current.result;
-    const byMode = {};
-    for (const [channel, mode] of Object.entries(result.early.modes)) (byMode[mode] ||= []).push(channel);
-    const early = ["shift", "ceil", "synthetic"].filter((mode) => byMode[mode])
-      .map((mode) => `${mode} ${byMode[mode].length}개 (${byMode[mode].join(", ")})`).join(" · ");
-    summaryRows($("inspect-summary"), [
-      ["샘플레이트", `${result.sample_rate} Hz`],
-      ["길이", `${result.duration_s.toFixed(3)} s`],
-      ["레이아웃", `${result.layout.name} (${result.layout.n_channels}ch)`],
-      ["활성 채널", `${result.active.length}개: ${result.active.join(", ")}`],
-      ["LFE 모드", result.lfe.lfe_mode],
-      ["초기 반사", early],
-    ]);
+    const rate = `${Number((result.sample_rate / 1000).toFixed(1))} kHz`;
+    $("inspect-summary").textContent = [
+      `${result.layout.name} (${result.layout.n_channels}ch)`, `스피커 ${result.active.length}개`, rate,
+      `${result.duration_s.toFixed(2)} s`,
+    ].join(" · ");
+    renderSpeakers(current.id, result);
   }
 
   // ---------------------------------------------------------------- 실행과 진행
+  /** 변환할 수 없는 이유와 고칠 수 있는 페이지. 변환할 수 있으면 null */
   function blockReason() {
-    if (!app.config) return "초기화 중입니다.";
-    if (!inputPath()) return "입력을 선택하세요.";
-    if (!layoutArg()) return "레이아웃 JSON 파일을 선택하세요.";
-    if (app.previewError) return "소리 조절 설정에 오류가 있습니다.";
-    if (app.inspect.error) return "진단 요청에 실패했습니다.";
+    if (!app.config) return ["초기화 중입니다.", null];
+    if (!inputPath()) return ["입력을 선택하세요.", "input"];
+    if (!layoutArg()) return ["레이아웃 JSON 파일을 선택하세요.", "input"];
+    if (app.previewError) return ["잔향 설정에 오류가 있습니다.", "shape"];
+    if (app.inspect.error) return ["진단 요청에 실패했습니다.", "input"];
     const current = currentInspect();
-    if (!current) return app.inspect.pending || app.inspect.id ? "입력을 진단하는 중입니다." : "입력 진단이 필요합니다.";
-    if (current.status === "running") return "입력을 진단하는 중입니다.";
-    if (current.status === "failed") return "진단에 실패했습니다. 입력 카드를 확인하세요.";
-    if (current.result.track_swap_violations.length && !app.polarityOk) return "트랙 배치를 확인하고 체크하세요.";
-    if (!outputPath()) return "출력 경로를 입력하세요.";
-    return "";
+    if (!current) {
+      return [app.inspect.pending || app.inspect.id ? "입력을 진단하는 중입니다." : "입력 진단이 필요합니다.", "input"];
+    }
+    if (current.status === "running") return ["입력을 진단하는 중입니다.", "input"];
+    if (current.status === "failed") return ["진단에 실패했습니다. 입력을 확인하세요.", "input"];
+    if (current.result.track_swap_violations.length && !app.polarityOk) return ["트랙 배치를 확인하고 체크하세요.", "input"];
+    if (!outputPath()) return ["출력 경로를 입력하세요.", "output"];
+    return null;
+  }
+
+  function runStatus(reason) {
+    const { status, stage, result } = app.server;
+    if (status === "committing") return ["결과를 저장하는 중입니다.", "output", ""];
+    if (status === "running") return [`${stage} 중`, "output", ""];
+    if (app.runError) return [app.runError, "output", "err"];
+    if (reason) return [...reason, ""];
+    if (status === "done") {
+      const [label, tone] = VERDICTS[result.verdict];
+      return [label, "output", tone === "pass" ? "" : tone];
+    }
+    if (status === "failed") return ["변환에 실패했습니다. 출력에서 이유를 확인하세요.", "output", "err"];
+    if (status === "cancelled") return ["취소했습니다.", null, ""];
+    return ["변환할 준비가 됐습니다.", null, ""];
   }
 
   function renderRun() {
@@ -219,20 +321,25 @@
     $("run").disabled = Boolean(reason) || app.submitting;
     $("cancel").hidden = !running;
     $("cancel").disabled = app.server.status !== "running";
-    $("run-reason").textContent = running
-      ? (app.server.status === "committing" ? "결과를 저장하는 중입니다." : "")
-      : app.runError || reason;
+
+    const [text, page, tone] = runStatus(reason);
+    const line = $("run-status");
+    if (line.textContent !== text) line.textContent = text;
+    line.className = `run-status ${tone}`;
+    line.disabled = !page;
+    line.dataset.target = page || "";
 
     const { status, stage, elapsed_s: elapsed } = app.server;
-    $("progress").hidden = status === "idle";
     const active = STAGES.indexOf(stage);
     [...$("stages").children].forEach((item, index) => {
-      const isDone = status === "done" || index < active;
-      item.className = isDone ? "done" : index === active ? "active" : "";
+      const isDone = status === "done" || status === "committing" || (running && index < active);
+      item.className = isDone ? "done" : running && index === active ? "active" : "";
       if (running && index === active) item.setAttribute("aria-current", "step");
       else item.removeAttribute("aria-current");
     });
-    $("elapsed").textContent = elapsed == null ? "" : `경과 ${Math.floor(elapsed)}초`;
+    const seconds = Math.floor(elapsed || 0);
+    $("elapsed").textContent = elapsed == null ? ""
+      : `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   }
 
   function renderResult() {
@@ -241,37 +348,41 @@
     if (key === app.resultKey) return;
     app.resultKey = key;
 
-    const finished = ["done", "failed", "cancelled"].includes(server.status);
-    $("result-empty").hidden = finished;
-    $("result-empty").textContent = busy() ? "변환 중입니다." : "아직 결과가 없습니다.";
-    $("result-badge").hidden = !finished;
+    const done = server.status === "done";
+    const [label, tone] = done ? VERDICTS[server.result.verdict]
+      : server.status === "failed" ? ["실행 실패", "err"]
+        : server.status === "cancelled" ? ["취소됨", ""]
+          : [busy() ? "변환 중입니다." : "변환하면 검증 결과가 여기에 나옵니다.", ""];
+    $("result-verdict").textContent = label;
+    $("result-verdict").className = `verdict ${tone}`;
     $("result-error").hidden = server.status !== "failed";
-    $("result-body").hidden = server.status !== "done";
-    if (!finished) return;
-
-    const [label, tone] = server.status === "done" ? VERDICTS[server.result.verdict]
-      : server.status === "failed" ? ["실행 실패", "err"] : ["취소됨", ""];
-    $("result-badge").textContent = label;
-    $("result-badge").className = `badge ${tone}`;
     $("result-error").textContent = server.error || "";
-    if (server.status !== "done") return;
+    $("result-body").hidden = !done;
+    $("reveal").hidden = !done;
+    $("gain-box").hidden = !done;
+    if (!done) return;
 
     const result = server.result;
     const gain = result.gain_db;
-    $("gain").textContent = gain == null ? "계산 불가" : `${gain >= 0 ? "+" : ""}${gain.toFixed(2)} dB`;
+    $("gain").textContent = gain == null ? "계산 불가" : signed(gain, 2);
     $("copy-gain").hidden = gain == null;
     $("copy-gain").textContent = "복사";
-    $("result-path").textContent = [server.output_path, server.report_path, server.sidecar_path]
-      .filter(Boolean).join("\n");
-    const names = (list) => (list.length ? list.join(", ") : "모두 통과");
-    summaryRows($("result-checks"), [
-      ["invariant", names(result.failed.invariant)],
-      ["target", names(result.failed.target)],
-      ["advisory", names(result.failed.advisory)],
-      ...(result.notes.length ? [["참고", result.notes.join(" / ")]] : []),
-    ]);
-    $("result-synthetic").hidden = !result.synthetic_channels.length;
-    $("result-synthetic").textContent = `synthetic 폴백 채널: ${result.synthetic_channels.join(", ")}`;
+    const checks = (list, bad) => (list.length ? [list.join(", "), bad] : ["모두 통과", ""]);
+    const rows = [
+      ["필수 검사", ...checks(result.failed.invariant, "err")],
+      ["목표 검사", ...checks(result.failed.target, "warn")],
+      ["참고 검사", ...checks(result.failed.advisory, "")],
+      ...(result.synthetic_channels.length
+        ? [["synthetic 폴백 채널", result.synthetic_channels.join(", "), "warn"]] : []),
+      ["출력", server.output_path, ""],
+      ["리포트", server.report_path, ""],
+      ...(server.sidecar_path ? [["채널 목록", server.sidecar_path, ""]] : []),
+    ];
+    $("result-checks").replaceChildren(...rows.map(([term, text, className]) => element("div", {},
+      element("dt", { textContent: term }), element("dd", { textContent: text, className }))));
+    $("result-notes").hidden = !result.notes.length;
+    $("result-notes").replaceChildren(...result.notes.map((note) => element("p", { textContent: note })));
+    $("log").scrollTop = $("log").scrollHeight;  // 결과가 나오며 로그 높이가 줄어도 끝을 보여 준다
   }
 
   function render() {
@@ -279,6 +390,7 @@
     renderInspect();
     renderRun();
     renderResult();
+    renderRail();
     for (const button of document.querySelectorAll(".dialog-button")) {
       button.disabled = app.dialogOpen;
     }
@@ -294,6 +406,7 @@
       const follow = log.scrollTop + log.clientHeight >= log.scrollHeight - 8;
       log.append(...state.logs.map((line) => document.createTextNode(`${line}\n`)));
       while (log.childNodes.length > 5000) log.firstChild.remove();
+      $("h-log").hidden = log.hidden = false;
       if (follow) log.scrollTop = log.scrollHeight;
     }
     app.logIndex = state.last_log_index;
@@ -336,6 +449,7 @@
     app.runError = "";
     render();
     try {
+      go("output");
       await api("/api/run", {
         method: "POST",
         body: {
@@ -384,40 +498,47 @@
     for (const item of SLIDERS) {
       const [low, high] = app.boot.ranges[item.key];
       const id = `value-${item.key}`;
+      const ratio = (value) => (value - low) / (high - low);
       const range = element("input", { type: "range", min: low, max: high, step: item.step });
       range.setAttribute("aria-label", `${item.name} (${item.unit})`);
+      const slot = element("div", { className: "sl" }, element("i"), range);
+      slot.style.setProperty("--d", ratio(app.boot.defaults[item.key]));
+      if (item.good) {
+        slot.style.setProperty("--a", ratio(item.good[0]));
+        slot.style.setProperty("--b", ratio(item.good[1]));
+      }
       const number = element("input", { type: "number", id, min: low, max: high, step: item.step });
-      const restore = element("button", { type: "button", className: "text", textContent: "복원", hidden: true });
-      restore.setAttribute("aria-label", `${item.name} 복원`);
+      const reset = () => setConfig(item.key, app.boot.defaults[item.key]);
       range.addEventListener("input", () => setConfig(item.key, Number(Number(range.value).toFixed(item.digits))));
+      range.addEventListener("dblclick", reset);
       number.addEventListener("change", () => {
         const raw = Number(number.value);
         if (number.value === "" || !Number.isFinite(raw)) return syncControls();
         setConfig(item.key, Number(Math.min(high, Math.max(low, raw)).toFixed(item.digits)));
       });
-      restore.addEventListener("click", () => {
-        setConfig(item.key, app.boot.defaults[item.key]);
-        number.focus();
-      });
-      $("sliders").append(element("div", { className: "slider" },
-        element("div", { className: "slider-head" },
-          element("div", {}, element("label", { htmlFor: id, textContent: item.name }),
-            element("p", { className: "caption", textContent: item.help })),
-          element("div", { className: "slider-value" }, restore, number, element("span", { textContent: item.unit }))),
-        range));
-      controls[item.key] = { range, number, restore };
+      const row = element("div", { className: "ctl" },
+        element("label", { htmlFor: id, textContent: item.name }), slot,
+        element("span", { className: "cap" }, number, element("span", { textContent: item.unit })));
+      row.dataset.tip = item.help
+        + (item.good ? ` · 추천 ${minus(String(item.good[0]))} ~ ${minus(String(item.good[1]))} ${item.unit}` : "");
+      $(`sliders-${item.group}`).append(row);
+      controls[item.key] = { range, number, slot, ratio, digits: item.digits };
     }
+    const fixed = element("div", { className: "ctl" }, element("span", { textContent: "초기 지연" }),
+      element("span", { className: "faint", textContent: "고정값" }), element("span", { className: "fixed", textContent: "20 ms" }));
+    fixed.dataset.tip = "직접음과 첫 반사음 사이의 간격(ITDG)";
+    $("sliders-time").append(fixed);
   }
 
   function syncControls() {
     const { defaults, preset_seed_pool: presets } = app.boot;
-    for (const [key, { range, number, restore }] of Object.entries(controls)) {
+    for (const [key, { range, number, slot, ratio, digits }] of Object.entries(controls)) {
       range.value = app.config[key];
-      number.value = app.config[key];
-      restore.hidden = app.config[key] === defaults[key];
+      number.value = app.config[key].toFixed(digits);
+      slot.style.setProperty("--p", ratio(app.config[key]));
     }
+    $("reset-shape").disabled = SLIDERS.every(({ key }) => app.config[key] === defaults[key]);
     $("reset-all").disabled = Object.keys(defaults).every((key) => app.config[key] === defaults[key]);
-    $("profile").value = SLIDERS.every(({ key }) => app.config[key] === defaults[key]) ? "default" : "custom";
     const preset = Object.keys(presets).find((name) => presets[name] === app.config.seed_pool);
     $("seed-preset").value = preset || "custom";
     $("workers").value = app.config.workers;
@@ -425,7 +546,7 @@
       .filter((key) => app.config[key] !== defaults[key] && !(key === "seed_pool" && preset));
     $("hidden-info").hidden = !hidden.length;
     $("hidden-info").textContent = hidden.length
-      ? `불러온 설정의 숨은 값(읽기 전용): ${hidden.map((key) => `${key}=${app.config[key]}`).join(", ")}` : "";
+      ? `불러온 설정에만 있는 값(읽기 전용): ${hidden.map((key) => `${key}=${app.config[key]}`).join(", ")}` : "";
   }
 
   function replaceConfig(config) {
@@ -497,46 +618,95 @@
     return node;
   }
 
+  let plot = null;
+
   function drawGraph() {
     const svg = $("graph");
-    const width = svg.clientWidth || 390;
-    const height = 240;
-    const box = { left: 36, right: width - 16, top: 8, bottom: height - 24 };
-    const x = (t) => box.left + (t / 1000) * (box.right - box.left);
+    const { clientWidth: width, clientHeight: height } = svg;
+    if (!width || !height) return;  // 다른 페이지가 열려 있다
+    const span = app.span;
+    const box = { left: 52, right: width - 16, top: 6, bottom: height - 28 };
+    const x = (t) => box.left + (t / span) * (box.right - box.left);
     const y = (v) => box.top + (-v / 80) * (box.bottom - box.top);
+    plot = { box, x, y, span };
     svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
 
     const clip = svgNode("clipPath", { id: "plot" });
     clip.append(svgNode("rect", {
       x: box.left, y: box.top, width: box.right - box.left, height: box.bottom - box.top,
     }));
-    const nodes = [clip, svgNode("rect", {
-      class: "shade", x: x(0), y: box.top, width: x(20) - x(0), height: box.bottom - box.top,
-    })];
+    const nodes = [clip];
     for (let v = 0; v >= -80; v -= 20) {
       nodes.push(svgNode("line", { class: "grid", x1: box.left, x2: box.right, y1: y(v), y2: y(v) }));
-      nodes.push(svgNode("text", { x: box.left - 6, y: y(v) + 4, "text-anchor": "end" }, String(v)));
+      nodes.push(svgNode("text", { x: box.left - 9, y: y(v) + 4, "text-anchor": "end" }, v ? minus(String(v)) : "0 dB"));
     }
-    for (let t = 0; t <= 1000; t += 200) {
-      const anchor = t === 1000 ? "end" : "middle";
-      nodes.push(svgNode("text", { x: x(t), y: height - 6, "text-anchor": anchor }, t === 1000 ? "1000 ms" : String(t)));
+    for (let i = 0; i <= 5; i += 1) {
+      const t = (span / 5) * i;
+      nodes.push(svgNode("line", { class: "grid time", x1: x(t), x2: x(t), y1: box.top, y2: box.bottom }));
+      nodes.push(svgNode("text", { x: x(t), y: height - 9, "text-anchor": i === 5 ? "end" : "middle" }, `${t} ms`));
     }
-    nodes.push(svgNode("text", { x: x(20) + 4, y: box.bottom - 6 }, "20 ms 고정"));
     if (app.preview) {
       const { t_ms: t, current_db: current, default_db: base, low_t_ms: lowT, low_db: low } = app.preview;
       const path = (times, values) => times.map((time, i) =>
         `${i ? "L" : "M"}${x(time).toFixed(1)},${y(Math.max(values[i], -100)).toFixed(1)}`).join("");
-      for (const [name, times, values] of [["default", t, base], ["current", t, current], ["low", lowT, low]]) {
-        nodes.push(svgNode("path", { class: `curve ${name}`, d: path(times, values), "clip-path": "url(#plot)" }));
+      const line = path(t, current);
+      nodes.push(svgNode("path", {
+        class: "area", d: `${line}L${x(t[t.length - 1])},${y(-100)}L${x(t[0])},${y(-100)}Z`, "clip-path": "url(#plot)",
+      }));
+      for (const [name, d] of [["default", path(t, base)], ["low", path(lowT, low)], ["current", line]]) {
+        nodes.push(svgNode("path", { class: `curve ${name}`, d, "clip-path": "url(#plot)" }));
       }
     }
+    nodes.push(svgNode("rect", {
+      class: "shade", x: x(0), y: box.top, width: x(20) - x(0), height: box.bottom - box.top,
+    }));
+    nodes.push(svgNode("line", { class: "fixed", x1: x(20), x2: x(20), y1: box.top, y2: box.bottom }));
+    nodes.push(svgNode("text", { class: "fixed-label", x: x(20) + 6, y: box.top + 13 }, "20 ms"));
+    nodes.push(svgNode("g", { id: "cursor" }));
     svg.replaceChildren(...nodes);
   }
 
-  // ---------------------------------------------------------------- 파일 선택
-  const dirName = (path) => path.replace(/[\\/][^\\/]*$/, "");
-  const baseName = (path) => path.replace(/^.*[\\/]/, "");
+  function interpolate(times, values, t) {
+    const last = times.length - 1;
+    if (t < times[0] || t > times[last]) return null;
+    const i = Math.min(last - 1, Math.max(0, times.findIndex((time) => time >= t) - 1));
+    return values[i] + ((values[i + 1] - values[i]) * (t - times[i])) / (times[i + 1] - times[i]);
+  }
 
+  function drawCursor(event) {
+    const cursor = document.getElementById("cursor");
+    if (!cursor || !plot) return;
+    const { box, span } = plot;
+    const px = event ? event.clientX - $("graph").getBoundingClientRect().left : -1;
+    if (!app.preview || px < box.left || px > box.right) return cursor.replaceChildren();
+    const t = ((px - box.left) / (box.right - box.left)) * span;
+    const { t_ms: times, current_db: current, low_t_ms: lowTimes, low_db: low } = app.preview;
+    const level = interpolate(times, current, t);
+    const lowLevel = interpolate(lowTimes, low, t);
+    const parts = [`${t.toFixed(1)} ms`];
+    if (level != null && level > -100) parts.push(signed(level, 1));
+    if (lowLevel != null && lowLevel > -100) parts.push(`저역 ${signed(lowLevel, 1)}`);
+    const text = svgNode("text", { y: box.top + 21 }, parts.join(" · "));
+    const frame = svgNode("rect", { y: box.top + 5, height: 24, rx: 6 });
+    cursor.replaceChildren(svgNode("line", { class: "cursor", x1: px, x2: px, y1: box.top, y2: box.bottom }),
+      svgNode("g", { class: "readout" }));
+    cursor.lastChild.append(frame, text);
+    const width = text.getComputedTextLength() + 20;
+    const left = px + 10 + width > box.right ? px - 10 - width : px + 10;
+    frame.setAttribute("x", left);
+    frame.setAttribute("width", width);
+    text.setAttribute("x", left + 10);
+  }
+
+  function setSpan(span) {
+    app.span = span;
+    for (const button of document.querySelectorAll("[data-span]")) {
+      button.setAttribute("aria-pressed", String(Number(button.dataset.span) === span));
+    }
+    drawGraph();
+  }
+
+  // ---------------------------------------------------------------- 파일 선택
   async function browse(mode, current, apply) {
     if (app.dialogOpen) return;
     app.dialogOpen = true;
@@ -577,16 +747,49 @@
     });
   }
 
-  function setTheme(choice) {
-    if (choice === "system") delete document.documentElement.dataset.theme;
-    else document.documentElement.dataset.theme = choice;
-    localStorage.setItem("brir-theme", choice);
+  const systemLight = matchMedia("(prefers-color-scheme: light)");
+
+  function applyTheme() {
+    const choice = localStorage.getItem("brir-theme") || "dark";
+    const theme = choice === "system" ? (systemLight.matches ? "light" : "dark") : choice;
+    document.documentElement.dataset.theme = theme;
+    document.querySelector('meta[name="theme-color"]').content = THEME_COLORS[theme];
     for (const button of document.querySelectorAll("[data-theme-choice]")) {
       button.setAttribute("aria-pressed", String(button.dataset.themeChoice === choice));
     }
   }
 
+  function bindTips() {
+    const tip = $("tip");
+    const show = (event) => {
+      const target = event.target.closest("[data-tip]");
+      tip.hidden = !target;
+      if (!target) return;
+      tip.textContent = target.dataset.tip;
+      const anchor = target.getBoundingClientRect();
+      const box = tip.getBoundingClientRect();
+      const above = anchor.top - box.height - 4;
+      tip.style.left = `${Math.max(8, Math.min(anchor.left, innerWidth - box.width - 8))}px`;
+      tip.style.top = `${above < 8 ? anchor.bottom + 4 : above}px`;
+    };
+    document.addEventListener("pointerover", show);
+    document.addEventListener("focusin", show);
+    document.documentElement.addEventListener("pointerleave", () => { tip.hidden = true; });
+  }
+
   function bindEvents() {
+    for (const button of document.querySelectorAll("[data-go]")) {
+      button.addEventListener("click", () => go(button.dataset.go));
+    }
+    $("run-status").addEventListener("click", () => go($("run-status").dataset.target));
+    $("notice-close").addEventListener("click", () => showNotice(""));
+    for (const button of document.querySelectorAll("[data-span]")) {
+      button.addEventListener("click", () => setSpan(Number(button.dataset.span)));
+    }
+    $("graph").addEventListener("pointermove", drawCursor);
+    $("graph").addEventListener("pointerleave", () => drawCursor(null));
+    bindTips();
+
     $("input-path").addEventListener("input", inputChanged);
     onEnter("input-path", () => scheduleInspect(0));
     $("pick-file").addEventListener("click", () => browse("input_file", inputPath(), (path) => {
@@ -632,8 +835,7 @@
     });
 
     $("reset-all").addEventListener("click", () => replaceConfig(app.boot.defaults));
-    $("profile").addEventListener("change", () => {
-      if ($("profile").value !== "default") return;
+    $("reset-shape").addEventListener("click", () => {
       const restored = Object.fromEntries(SLIDERS.map(({ key }) => [key, app.boot.defaults[key]]));
       replaceConfig({ ...app.config, ...restored });
     });
@@ -680,9 +882,13 @@
 
   // ---------------------------------------------------------------- 시작
   async function start() {
-    setTheme(localStorage.getItem("brir-theme") || "system");
+    applyTheme();
+    systemLight.addEventListener("change", applyTheme);
     for (const button of document.querySelectorAll("[data-theme-choice]")) {
-      button.addEventListener("click", () => setTheme(button.dataset.themeChoice));
+      button.addEventListener("click", () => {
+        localStorage.setItem("brir-theme", button.dataset.themeChoice);
+        applyTheme();
+      });
     }
     try {
       app.boot = await api("/api/bootstrap");
@@ -707,10 +913,11 @@
       for (const button of document.querySelectorAll(".dialog-button")) button.hidden = true;
     }
     $("workers").max = app.boot.cpu_count;
+    $("workers-hint").textContent = `추천 ${app.boot.recommended_workers}개, 최대 ${app.boot.cpu_count}개`;
     buildSliders();
     bindEvents();
     syncControls();
-    drawGraph();
+    go("input");
     new ResizeObserver(drawGraph).observe($("graph"));
     schedulePreview();
     render();
