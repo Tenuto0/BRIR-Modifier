@@ -1,4 +1,4 @@
-# BRIR Modifier `v0.1.0-beta.1`
+# BRIR Modifier `v0.1.0-beta.2`
 
 다채널 BRIR(바이노럴 룸 임펄스 응답)의 외부화와 공간감을 극대화하는 도구입니다.
 
