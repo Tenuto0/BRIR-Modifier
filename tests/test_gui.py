@@ -560,7 +560,44 @@ def test_layout_candidates_and_renamed_30ch():
         check(any("hesuvi.wav" in note for note in result["notes"]), f"파일명 안내가 없음: {result['notes']}")
 
 
+def test_profiles():
+    with running_server() as (_, client):
+        boot = client.get("/api/bootstrap")
+        found = boot["profiles"]
+        check([p["id"] for p in found] == ["default", "large_hall_5m"], f"프로필 목록: {found}")
+        keys = set(found[0]["config"])
+        for profile in found:
+            for key in ("name", "room_size", "distance", "reverb_time", "note"):
+                check(isinstance(profile[key], str) and profile[key], f"{profile['id']}: {key} 없음")
+            check("summary" not in profile, f"{profile['id']}: summary가 남아 있음")
+            check(set(profile["config"]) == keys and keys <= set(boot["defaults"]), f"{profile['id']}: 필드가 다름")
+        check(all(boot["defaults"][k] == v for k, v in found[0]["config"].items()), "default 프로필이 기본값과 다름")
+
+        reply = client.post("/api/preview", {"config": found[1]["config"]})
+        got = reply["normalized_config"]
+        check((got["itdg_ms"], got["early_end_ms"], got["buildup_end_ms"]) == (22.0, 60.0, 50.0), f"창: {got}")
+        check(reply["is_default_profile"] is False and reply["low_t_ms"][0] == 60.0, "대형 홀 미리보기가 다름")
+
+        old = {"early_db": -4.0, "late_db": -8.0, "low_rel_db": -9.0, "plateau_ms": 160, "decay_t": 0.9}
+        got = client.post("/api/preview", {"config": old})["normalized_config"]
+        check(got == dict(dataclasses.asdict(core.ShapeConfig()), **old), f"구버전 설정 보완이 다름: {got}")
+
+
+def test_inspect_key_window():
+    base = gui_jobs.make_inspect_key("in.wav", "auto", "auto", core.ShapeConfig())
+    for change in ({"itdg_ms": 21.0}, {"early_end_ms": 55.0}, {"buildup_end_ms": 35.0}):
+        key = gui_jobs.make_inspect_key("in.wav", "auto", "auto", core.ShapeConfig(**change))
+        check(key != base, f"{change}: 진단 키가 그대로")
+    with tempfile.TemporaryDirectory() as tmp, fake_cli(tmp), running_server() as (_, client):
+        src, out = os.path.join(tmp, "in.wav"), os.path.join(tmp, "out.wav")
+        write_text(src, "target_miss")
+        inspect_id = inspect(client, src, {})
+        reply = client.post("/api/run", run_body(src, out, inspect_id, {"itdg_ms": 21.0}), expect=409)
+        check(reply["code"] == "stale_inspect" and not leftovers(out), f"창 변경 후 실행됨: {reply}")
+
+
 TESTS = [test_security_and_mime, test_config_defaults_and_preservation, test_preview_matches_core,
+         test_profiles, test_inspect_key_window,
          test_exit_codes_and_corrupt_report, test_exclusive_copy_no_overwrite, test_cancel_workers2_cleanup,
          test_gui_cli_sha256_match, test_layout_candidates_and_renamed_30ch]
 

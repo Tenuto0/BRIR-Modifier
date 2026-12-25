@@ -25,10 +25,11 @@ BASE_THRESHOLDS = {"drr": 1.2, "c50": 5.5, "c80": 6.2, "c80_4k": 5.0, "direct_ov
 SYNTHETIC_NA = ("early_ap_lti_ild", "early_ap_lti_ic", "early_ic_preserve", "early_ild_preserve")
 
 
-def _theory(trans, early_db, late_db):
-    e, late = lin(early_db), lin(late_db)
-    e80 = lin(trans["e80_expected_db"])
-    return {"drr": -db(e + late), "c50": db((1 + e) / late), "c80": db((1 + e + max(late - e80, 0)) / e80)}
+def _theory(trans):
+    """설계 곡선의 고정 창(50/80ms) 적분으로 구한 DRR/C50/C80."""
+    pre50, post50, post80 = trans["pre50"], trans["post50"], trans["post80"]
+    return {"drr": -db(pre50 + post50), "c50": db((1.0 + pre50) / max(post50, 1e-30)),
+            "c80": db((1.0 + pre50 + post50 - post80) / max(post80, 1e-30))}
 
 
 def thresholds(cfg, trans):
@@ -37,9 +38,8 @@ def thresholds(cfg, trans):
     if cfg.is_default_profile:
         return out
     ref_cfg = core.ShapeConfig()
-    ref = _theory(core.solve_transition(ref_cfg.early_db, ref_cfg.late_db, ref_cfg), ref_cfg.early_db,
-                  ref_cfg.late_db)
-    now = _theory(trans, cfg.early_db, cfg.late_db)
+    ref = _theory(core.solve_transition(ref_cfg.early_db, ref_cfg.late_db, ref_cfg))
+    now = _theory(trans)
     delta = {k: now[k] - ref[k] for k in now}
     for key, kind in (("drr", "drr"), ("phantom_drr", "drr"), ("c50", "c50"), ("phantom_c50", "c50"),
                       ("c80", "c80"), ("c80_4k", "c80"), ("phantom_c80", "c80")):
@@ -48,24 +48,25 @@ def thresholds(cfg, trans):
     return out
 
 
-def early_checks(plan, cfg, c, rendered, dry, orig, t0):
+def early_checks(plan, cfg, c, rendered, dry, orig, t0, win):
     """최종 초기반사의 자기상관, dry와의 상호상관, 올패스 전후 IC/ILD."""
     final, noap, info = rendered["early_final"], rendered["noap_final"], rendered["info"]["early"]
-    controls = core.early_controls(final, t0, plan.seed_id[c], cfg.base_seed, cfg.early_control_count)
+    controls = core.early_controls(final, t0, plan.seed_id[c], cfg.base_seed, cfg.early_control_count, win)
     dry_f = core.bp(dry, "xc")
-    win = slice(t0 + ms(20), t0 + ms(60))
-    src = slice(t0 + ms(5), t0 + ms(45))
-    ic_final = core.broad_ic(core.bp(final, "mid")[win])
-    ild_f = core.third_ild(final[win], core.ILD_EARLY_C)
-    diff_noap = ild_f - core.third_ild(noap[win], core.ILD_EARLY_C)
+    win_sl = slice(t0 + ms(win.a), t0 + ms(win.mask_end))
+    src_end = 45.0 + (win.mask_end - 60.0) - (win.a - 20.0)  # 원본 비교 구간은 초기 창과 같은 길이
+    src = slice(t0 + ms(5), t0 + ms(src_end))
+    ic_final = core.broad_ic(core.bp(final, "mid")[win_sl])
+    ild_f = core.third_ild(final[win_sl], core.ILD_EARLY_C)
+    diff_noap = ild_f - core.third_ild(noap[win_sl], core.ILD_EARLY_C)
     diff_orig = ild_f - core.third_ild(orig[src], core.ILD_EARLY_C)
     return {
         "lti_ild_max_db": info["lti_ild_max_db"], "lti_ic_diff": info["lti_ic_diff"],
         "autocorr": core.early_autocorr_max(final, t0),
         "autocorr_control_max": max(core.early_autocorr_max(s, t0, True) for s in controls),
-        "xcorr_15ms": core.early_xcorr_max(dry_f, final, t0),
-        "xcorr_15ms_control_max": max(core.early_xcorr_max(dry_f, s, t0, True) for s in controls),
-        "ic_change_vs_no_ap": float(abs(ic_final - core.broad_ic(core.bp(noap, "mid")[win]))),
+        "xcorr_15ms": core.early_xcorr_max(dry_f, final, t0, win),
+        "xcorr_15ms_control_max": max(core.early_xcorr_max(dry_f, s, t0, win, True) for s in controls),
+        "ic_change_vs_no_ap": float(abs(ic_final - core.broad_ic(core.bp(noap, "mid")[win_sl]))),
         "ild_rms_change_vs_no_ap_500_8k_db": float(np.sqrt(np.mean(diff_noap ** 2))),
         "ild_max_change_vs_no_ap_500_8k_db": float(np.abs(diff_noap).max()),
         "ild_rms_change_vs_original_500_8k_db": float(np.sqrt(np.mean(diff_orig ** 2))),
@@ -76,16 +77,17 @@ def _channel(result, y, c, th):
     """채널 1개의 지표와 합격 여부. 반환: (기록, 판정 dict, 내부 배열)."""
     plan, cfg, x = result.plan, result.config, result.x_core
     t0, trans, tg = result.t0s[c], result.trans, result.tg
+    win = cfg.window
     r, az = result.rendered[c], plan.az[c]
     xi, yi = plan.pair(x, c), plan.pair(y, c)
     exp = core.to32(result.dry[c] * core.FADE)
     head = t0 + ms(5)
     diff = float(np.abs(yi[:head] - exp[:head]).max())
     added = yi - exp
-    prot = db(np.sum(added[head:t0 + ms(20)] ** 2) / np.sum(exp[:head] ** 2))
-    m = core.metrics(yi, t0)
-    peak = core.peak_20_50(yi, t0, result.dref[c])
-    ev = core.plateau_eval(yi, t0, trans["P_target"])
+    prot = db(np.sum(added[head:t0 + ms(win.a)] ** 2) / np.sum(exp[:head] ** 2))
+    m = core.metrics(yi, t0, win)
+    peak = core.peak_20_50(yi, t0, result.dref[c], win)
+    ev = core.plateau_eval(yi, t0, trans["P_target"], win)
     e0 = core.energy_20_100(xi)
     dry_low = db(core.energy_20_100(result.dry[c]) / e0)
     out_low = db(core.energy_20_100(yi) / e0)
@@ -93,7 +95,7 @@ def _channel(result, y, c, th):
     ic_comp = core.late_ic(comp, t0)
     e1 = r["info"]["e1"]
     final_ripple = float(np.std(core.common_spectrum_dev(r["early_final"])))
-    ec = early_checks(plan, cfg, c, r, result.dry[c], xi, t0)
+    ec = early_checks(plan, cfg, c, r, result.dry[c], xi, t0, win)
 
     signals = (result.dry_raw[c], result.dry_low[c], result.dry[c])
     p_raw, p_low, p_fin = (core.band_power(core.direct_window(s, t0)) for s in signals)
@@ -125,13 +127,14 @@ def _channel(result, y, c, th):
                                and ec["ild_max_change_vs_no_ap_500_8k_db"] <= 2.0),
         "gated_low": abs(dry_low) <= 0.3,
         "low_ratio": cfg.low_rel_db - 1.0 <= m["low_minus_mid_ratio_db"] <= cfg.low_rel_db + 1.0,
-        "seg_20_50": abs(m["e20_50_db"] - tg["e20_50_db"]) <= 0.2,
-        "seg_50_plus": abs(m["e50_plus_db"] - tg["tail_50_plus_db"]) <= 0.2,
-        "seg_50_160": abs(m["e50_160_db"] - trans["e50_160_expected_db"]) <= 0.7,
+        "seg_20_50": abs(m["e_early_db"] - tg["e20_50_db"]) <= 0.2,  # 항목 이름은 유지, 창은 win
+        "seg_50_plus": abs(m["e_late_db"] - tg["tail_50_plus_db"]) <= 0.2,
+        "seg_50_160": abs(m["e_late_160_db"] - trans["e50_160_expected_db"]) <= 0.7,
         "seg_80_250": abs(m["e80_250_db"] - trans["e80_250_expected_db"]) <= 0.7,
         "seg_500_plus": m["e500_plus_db"] <= (-33.0 if cfg.is_default_profile
                                               else trans["e500_plus_expected_db"] + 3.0),
-        "direct_over_5_50": m["direct_over_5_50_db"] >= th["direct_over_5_50"],
+        "direct_over_5_50": m["direct_over_5_50_db" if cfg.is_default_profile else "direct_over_e_early_db"]
+                            >= th["direct_over_5_50"],
         "ch_drr": m["drr_db"] >= th["drr"],
         "ch_c50": m["c50_db"] >= th["c50"],
         "ch_c80": m["c80_db"] >= th["c80"],
@@ -204,6 +207,7 @@ def verify(result, progress=None):
     plan, cfg, x, trans = result.plan, result.config, result.x_core, result.trans
     y = result.out_f32.astype(np.float64)
     layout, active, t0s = plan.layout, plan.active, result.t0s
+    win = cfg.window
     M = len(active)
     scale = max(1.0, math.sqrt(13.0 / max(M, 1)))
     th = thresholds(cfg, trans)
@@ -243,11 +247,11 @@ def verify(result, progress=None):
 
     # ---- 채널 간 균일성, 플래토
     if M >= 2:
-        tgt["span_20_50"] = float(np.ptp([channels[c]["e20_50_db"] for c in active])) <= 0.4
-        tgt["span_50_plus"] = float(np.ptp([channels[c]["e50_plus_db"] for c in active])) <= 0.4
+        tgt["span_20_50"] = float(np.ptp([channels[c]["e_early_db"] for c in active])) <= 0.4
+        tgt["span_50_plus"] = float(np.ptp([channels[c]["e_late_db"] for c in active])) <= 0.4
     length = N - max(t0s.values())
     mean_dens = np.mean([inner[c]["dens"][t0s[c]:t0s[c] + length] / result.D[c] for c in active], axis=0)
-    tgt["smooth_60_400_mean"] = core.smooth_dev(mean_dens, 0, trans["P_target"]) <= min(2.5, 1.0 * scale)
+    tgt["smooth_60_400_mean"] = core.smooth_dev(mean_dens, 0, trans["P_target"], win) <= min(2.5, 1.0 * scale)
     plat = {c: inner[c]["ev"] for c in active}
     first = plat[active[0]]
     for f in core.PLAT_OCT_F:
@@ -269,13 +273,19 @@ def verify(result, progress=None):
     (tgt if cfg.is_default_profile else adv)["etc_500ms_median_200hz"] = etc_hp <= -60.0
     adv["etc_500ms_median_broadband"] = etc_bb <= -60.0
 
-    # ---- 전이 40~65ms
-    a, b = ms(40), ms(65)
+    # ---- 전이(기본 40~65ms)와 빌드업
     e = np.mean([np.mean(core.bp(plan.pair(y, c), "mid") ** 2, axis=1)[t0s[c]:t0s[c] + length] / result.D[c]
                  for c in active], axis=0)
-    got = 10 * np.log10(uniform_filter1d(e, ms(5), mode="constant")[a:b] + 1e-30)
-    want = 10 * np.log10(uniform_filter1d(trans["P_target"] / FS, ms(5), mode="constant")[a:b] + 1e-30)
-    tgt["transition_40_65"] = float(np.abs(got - want).max()) <= min(2.0, 1.0 * scale)
+    got_db = 10 * np.log10(uniform_filter1d(e, ms(5), mode="constant") + 1e-30)
+    want_db = 10 * np.log10(uniform_filter1d(trans["P_target"] / FS, ms(5), mode="constant") + 1e-30)
+
+    def density_dev(start_ms, stop_ms):
+        a, b = ms(start_ms), ms(stop_ms)
+        return float(np.abs(got_db[a:b] - want_db[a:b]).max())
+
+    tgt["transition_40_65"] = density_dev(win.transition_eval_a, win.transition_eval_b) <= min(2.0, 1.0 * scale)
+    if cfg.buildup_end_ms > 0.0:
+        tgt["buildup"] = density_dev(win.a + 4.0, win.build_end) <= min(3.0, 1.5 * scale)
 
     # ---- 음색 스펙트럼
     So = np.mean([inner[c]["spec_out"] for c in plan.ground], 0)
@@ -326,8 +336,8 @@ def verify(result, progress=None):
         t0 = min(t0s["FL"], t0s["FR"])
         s = plan.pair(y, "FL") + plan.pair(y, "FR")
         sx = plan.pair(x, "FL") + plan.pair(x, "FR")
-        pm = core.metrics(s, t0)
-        early_ic = core.broad_ic(core.bp(s, "ic")[t0 + ms(20):t0 + ms(50)])
+        pm = core.metrics(s, t0, win)
+        early_ic = core.broad_ic(core.bp(s, "ic")[t0 + ms(win.a):t0 + ms(win.b)])
 
         def lr(v):
             return db(np.sum(v[:, 0] ** 2) / np.sum(v[:, 1] ** 2))
@@ -382,7 +392,11 @@ def clean(o):
 def build_report(result, verification, *, input_name, output_name, input_sha256, output_sha256, sample_rate_in,
                  norm_meta, extra_advisories=()):
     """절대 경로와 채널별 원자료를 담지 않는 리포트. 파일 이름은 basename만 받는다."""
+    cfg = result.config
     return clean({
+        "early_window": {"itdg_ms": cfg.itdg_ms, "early_end_ms": cfg.early_end_ms,
+                         "buildup_end_ms": cfg.buildup_end_ms},
+        "air_e_db": {"applied": cfg.air_max_db < 0.0, "start_hz": cfg.air_start_hz, "max_db": cfg.air_max_db},
         "input_name": input_name, "output_name": output_name,
         "input_sha256": input_sha256, "output_sha256": output_sha256,
         "sample_rate_in": sample_rate_in,

@@ -143,6 +143,7 @@ strong { font-weight: 600; color: var(--ink); }
 .ctl { display: grid; grid-template-columns: 76px minmax(0, 1fr) 78px; column-gap: 14px; align-items: center; height: 36px; }
 .ctl label { white-space: nowrap; }
 .ctl .fixed { text-align: right; font-size: 12px; color: var(--faint); padding-right: 9px; }
+.ctl .window { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sl { --p: 0; --d: 0; --a: 0; --b: 0; position: relative; height: 24px; }
 .sl::before, .sl::after, .sl i { content: ""; position: absolute; pointer-events: none; }
 .sl::before { top: 10.5px; left: 0; right: 0; height: 3px; border-radius: 1.5px; background: var(--track); }
@@ -222,6 +223,20 @@ h2 { margin: 24px 0 6px; font-size: 14px; font-weight: 600; color: var(--ink); }
 .notes { margin-top: 14px; font-size: 12px; color: var(--dim); overflow-wrap: anywhere; }
 .notes p + p { margin-top: 4px; }
 
+/* 공간 프로필 카드 */
+.profiles {
+  display: grid; flex: none; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; margin-bottom: 12px;
+}
+.profile {
+  display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 10px 14px; border: 1px solid var(--line);
+  border-radius: 6px; background: var(--raised); box-shadow: var(--lit);
+}
+.profile:hover { background: var(--raised-hover); border-color: var(--line-hover); }
+.profile[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent-line); }
+.profile-name { font-weight: 600; color: var(--ink); margin-bottom: 4px; }
+.profile-spec { display: grid; grid-template-columns: 60px minmax(0, 1fr); column-gap: 8px; font-size: 12px; }
+.profile-spec span:first-child { color: var(--faint); white-space: nowrap; }
+
 /* 그래프 */
 .graph {
   display: flex; flex: 1 1 0; flex-direction: column; min-height: 260px; overflow: hidden;
@@ -238,6 +253,7 @@ h2 { margin: 24px 0 6px; font-size: 14px; font-weight: 600; color: var(--ink); }
 #graph .grid { stroke: var(--hairline); }
 #graph .grid.time { opacity: .6; }
 #graph .shade { fill: var(--accent); opacity: .08; }
+#graph .buildup { fill: var(--accent); opacity: .05; }
 #graph .fixed { stroke: var(--accent); stroke-dasharray: 3 3; opacity: .75; }
 #graph .fixed-label { fill: var(--accent); }
 #graph .area { fill: var(--accent); opacity: .12; }
@@ -317,6 +333,7 @@ h2 { margin: 24px 0 6px; font-size: 14px; font-weight: 600; color: var(--ink); }
   .page { padding: 16px; }
   .notice { padding: 6px 16px; }
   .controls { grid-template-columns: 1fr; }
+  .profiles { grid-template-columns: minmax(0, 1fr); }
   .options .select + label { margin-left: 0; }
   .transport { grid-template-columns: auto minmax(0, 1fr); row-gap: 10px; padding: 12px 16px; }
   .run { margin-left: 0; }

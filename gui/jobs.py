@@ -91,8 +91,10 @@ def write_json(path, data):
         json.dump(data, fh)
 
 
-def make_inspect_key(input_path, layout_arg, early_mode, early_db):
-    blob = json.dumps([os.path.normcase(input_path), layout_arg, early_mode, early_db])
+def make_inspect_key(input_path, layout_arg, early_mode, cfg):
+    """진단 결과(초기반사 판정)에 영향을 주는 값만 담는다."""
+    blob = json.dumps([os.path.normcase(input_path), layout_arg, early_mode, cfg.early_db, cfg.itdg_ms,
+                       cfg.early_end_ms, cfg.buildup_end_ms])
     return hashlib.sha256(blob.encode("utf-8", "surrogatepass")).hexdigest()
 
 
@@ -238,7 +240,7 @@ class JobManager:
         early_mode = choice(payload.get("early_mode", "auto"), EARLY_MODES, "early_mode")
         cfg, values = resolve_config(payload.get("config"))
         record = {"id": secrets.token_hex(8),
-                  "key": make_inspect_key(input_path, layout_arg, early_mode, cfg.early_db),
+                  "key": make_inspect_key(input_path, layout_arg, early_mode, cfg),
                   "status": "running", "result": None, "error": None, "layout_candidates": [],
                   "input_path": input_path}
         with self._lock:
@@ -299,7 +301,7 @@ class JobManager:
         head = choice(payload.get("head", "trim"), HEAD_MODES, "head")
         cfg, values = resolve_config(payload.get("config"))
         ignore = payload.get("ignore_polarity_check") is True
-        key = make_inspect_key(input_path, layout_arg, early_mode, cfg.early_db)
+        key = make_inspect_key(input_path, layout_arg, early_mode, cfg)
         report_path = f"{output_path}.report.json"
         with self._lock:
             if self._closed:

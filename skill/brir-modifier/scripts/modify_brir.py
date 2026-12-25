@@ -13,24 +13,25 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from brir_modifier import __version__, core, early_fallback, layouts, verify  # noqa: E402
+from brir_modifier import __version__, core, early_fallback, layouts, profiles, verify  # noqa: E402
 from brir_modifier import io as brir_io  # noqa: E402
 
 PRESET_SEED_POOL = {"quality": 12, "fast": 4}
 INT_FIELDS = ("base_seed", "seed_pool", "early_ap_seed_pool", "early_control_count", "workers")
 
 
-def build_config(config_path=None, preset=None, **overrides):
-    """JSON 설정 -> preset -> 명령행 값 순으로 덮어쓴다."""
-    values = {}
+def build_config(config_path=None, preset=None, profile=None, **overrides):
+    """ShapeConfig 기본값 -> profile -> JSON 설정 -> preset -> 명령행 값 순으로 덮어쓴다."""
+    values = profiles.get_profile(profile)["config"] if profile else {}
     if config_path:
         with open(config_path, encoding="utf-8-sig") as fh:
-            values = json.load(fh)
-        if not isinstance(values, dict):
+            loaded = json.load(fh)
+        if not isinstance(loaded, dict):
             raise ValueError("설정 JSON은 객체여야 합니다")
-        unknown = set(values) - {f.name for f in dataclasses.fields(core.ShapeConfig)}
+        unknown = set(loaded) - {f.name for f in dataclasses.fields(core.ShapeConfig)}
         if unknown:
             raise ValueError(f"알 수 없는 설정 항목: {sorted(unknown)}")
+        values.update(loaded)
     if preset:
         values["seed_pool"] = PRESET_SEED_POOL[preset]
     values.update({k: v for k, v in overrides.items() if v is not None})
@@ -67,7 +68,8 @@ def prepare(input_path, layout_arg="auto", early_mode="auto", config=None):
     lfe_info = layouts.analyze_lfe(x, layout)
     x_core, meta = brir_io.normalize_to_core(x, fs, layout, speakers)
     t0s = {sp.name: brir_io.speaker_t0(x_core, sp) for sp in speakers}
-    early = early_fallback.classify_early_modes(x_core, speakers, t0s, noise_floor, cfg.early_db, early_mode)
+    early = early_fallback.classify_early_modes(x_core, speakers, t0s, noise_floor, cfg.early_db, early_mode,
+                                                target_width_ms=cfg.window.effective_width_ms)
     notes = [*loaded.notes, *meta.advisories]
     if layout.name == "stereo-2ch":
         notes.append("stereo-2ch는 FL 스피커 1개를 정면(center)으로 처리합니다")
@@ -166,7 +168,9 @@ def parse_args(argv=None):
     p.add_argument("--layout", default="auto",
                    help=f"auto, {', '.join(layouts.BUILTIN_LAYOUTS)} 또는 JSON 경로")
     p.add_argument("--config", help="ShapeConfig JSON")
-    for name in ("early-db", "late-db", "low-rel-db", "plateau-ms", "decay-t"):
+    p.add_argument("--profile", choices=profiles.profile_ids(), help="공간/음향 프로필 (생략 시 default)")
+    for name in ("early-db", "late-db", "low-rel-db", "plateau-ms", "decay-t", "itdg-ms", "early-end-ms",
+                 "buildup-end-ms", "air-start-hz", "air-max-db", "early-peak-rel-db"):
         p.add_argument(f"--{name}", type=float)
     p.add_argument("--early-mode", default="auto", choices=("auto", "shift", "ceil", "synthetic"))
     p.add_argument("--head", default="trim", choices=("trim", "full"))
@@ -188,9 +192,10 @@ def main(argv=None):
         workers = args.workers
         if workers is None and not _config_sets_workers(args.config):
             workers = core.recommended_workers()
-        cfg = build_config(args.config, args.preset, early_db=args.early_db, late_db=args.late_db,
-                           low_rel_db=args.low_rel_db, plateau_ms=args.plateau_ms, decay_t=args.decay_t,
-                           workers=workers)
+        if args.profile and args.config:
+            print("참고: --config가 --profile 값을 덮어씁니다", file=sys.stderr)
+        cfg = build_config(args.config, args.preset, args.profile, workers=workers,
+                           **{key: getattr(args, key) for key in profiles.SHAPE_KEYS})
         if args.inspect:
             prep = prepare(args.input, args.layout, args.early_mode, cfg)
             print(json.dumps(inspection(prep), ensure_ascii=False, indent=1, allow_nan=False))

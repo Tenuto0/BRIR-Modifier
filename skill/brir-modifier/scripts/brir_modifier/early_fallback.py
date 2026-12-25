@@ -11,14 +11,14 @@ AMP_NEED_MAX_DB = 12.0
 SNR_5_30_MIN_DB, SNR_30_45_MIN_DB = 15.0, 10.0
 DENSITY_RATIO_CEIL_DB = -7.3
 
-REFLECTION_COUNT = 505
-EARLY_END_MS = 60.0
+REFLECTION_COUNT = 505  # 40 ms 구간(20~60 ms)당 반사 수
 LEFT_NAMES = ("FL", "WL", "SL", "BL", "TFL", "TBL")
 LEFT_PROBS = (.1, .2, .25, .2, .1, .15)
 REAR_SIDE_BIAS = 0.05  # 반대편 귀 방향 에너지 비율 - 0.5 (전방 3채널은 0)
 
 
-def classify_early_modes(x_48, active_speakers, t0s, noise_floor_info, target_early_db=-5.0, forced_mode="auto"):
+def classify_early_modes(x_48, active_speakers, t0s, noise_floor_info, target_early_db=-5.0, forced_mode="auto",
+                         *, target_width_ms=30.0):
     """좌우 쌍 단위로 shift / ceil / synthetic을 정한다. 반환: {"modes": 채널별, "pairs": 진단}."""
     if forced_mode not in ("auto",) + MODES:
         raise ValueError(f"early mode는 auto, shift, ceil, synthetic 중 하나여야 합니다: {forced_mode}")
@@ -32,7 +32,7 @@ def classify_early_modes(x_48, active_speakers, t0s, noise_floor_info, target_ea
             direct = max(core.energy(m, 0, t0 + core.ms(5)), 1e-30)
             d_5_30 = core.energy(m, t0 + core.ms(5), t0 + core.ms(30)) / 25.0
             d_30_45 = core.energy(m, t0 + core.ms(30), t0 + core.ms(45)) / 15.0
-            target_d = core.lin(target_early_db) * direct / 30.0
+            target_d = core.lin(target_early_db) * direct / target_width_ms
             rel = nf.get(sp.name, {}).get("rel_direct_per_ms")
             rows.append({
                 "amp_need_db": core.db(target_d / max(d_5_30, 1e-30)),
@@ -80,16 +80,16 @@ def _map_direction(name, active_names, speaker_dirs, hrtf_weights):
 
 
 def synthetic_early(ch_name, kernels, hrtf_weights, active_names, speaker_dirs, t0, ap_seed, flatten_beta,
-                    base_seed):
-    """20~60ms 이산 반사 12방향 + 채널 올패스 + 밀도 평탄화. 반환: (er_raw, ref_raw, info)."""
+                    base_seed, win):
+    """win.a~win.mask_end(기본 20~60ms) 이산 반사 12방향 + 채널 올패스 + 밀도 평탄화. 반환: (er_raw, ref_raw, info)."""
     n_len, ms = core.N, core.ms
     idx = layouts.canonical_seed_id(ch_name)
     rng = np.random.default_rng([base_seed, ap_seed, 3, idx])
     az, el = speaker_dirs[ch_name]
     bias = 0.0 if abs(az) <= 30 and el == 0 else REAR_SIDE_BIAS
     frac_l = 0.5 if az % 180 == 0 else (0.5 - bias if az < 0 else 0.5 + bias)
-    n = REFLECTION_COUNT
-    times = core.GATE_MS + (np.arange(n) + rng.uniform(0.1, 0.9, n)) * (EARLY_END_MS - core.GATE_MS) / n
+    n = int(round(REFLECTION_COUNT * (win.mask_end - win.a) / 40.0))
+    times = win.a + (np.arange(n) + rng.uniform(0.1, 0.9, n)) * (win.mask_end - win.a) / n
     amps = rng.uniform(0.7, 1.2, n)
     probs = np.array(LEFT_PROBS)
     trains, acc, mapping = {}, [0.0, 0.0], {}
@@ -121,15 +121,15 @@ def synthetic_early(ch_name, kernels, hrtf_weights, active_names, speaker_dirs, 
     mix = core.allpass_aligned(mix, h, delay)
     mix = core.hp_causal(mix, 170 if az == 0 and el == 0 else 120)
 
-    mask = core.mask_20_60(t0)
+    mask = core.mask_20_60(t0, win)
     ref = mix * mask
     e_mid = core.uniform_filter1d(np.mean(core.bp(ref, "mid") ** 2, axis=1), ms(4), mode="constant")
-    level = float(np.median(e_mid[t0 + ms(23):t0 + ms(55)]))
+    level = float(np.median(e_mid[t0 + ms(win.level_a):t0 + ms(win.level_b)]))
     g_env = np.clip(np.sqrt((level + 1e-30) / (e_mid + level * 1e-3 + 1e-30)), 0.15, 3.5)
     g_env = core.uniform_filter1d(g_env, ms(3), mode="nearest")[:, None]
     er = ref * g_env * core.flatten_gain(ref * g_env, flatten_beta) * mask
 
-    span = g_env[t0 + ms(23):t0 + ms(55), 0]
+    span = g_env[t0 + ms(win.level_a):t0 + ms(win.level_b), 0]
     info = {"ap_seed": ap_seed, "flatten": flatten_beta, "allpass_delay_samples": delay,
             "density_gain_23_55_min_max": [float(span.min()), float(span.max())],
             "is_synthetic": True, "lti_ild_max_db": 0.0, "lti_ic_diff": 0.0,

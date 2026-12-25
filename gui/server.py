@@ -21,7 +21,7 @@ import numpy as np
 
 from .jobs import ApiError, ConflictError, JobManager, choice, resolve_config
 from .jobs import kill_tree, modify_brir, layouts
-from brir_modifier import __version__, core  # jobs가 scripts 경로를 등록한 뒤에 가져온다
+from brir_modifier import __version__, core, profiles  # jobs가 scripts 경로를 등록한 뒤에 가져온다
 
 GUI_DIR = Path(__file__).resolve().parent
 DIALOG = GUI_DIR / "dialog.py"
@@ -46,9 +46,8 @@ class Preview:
     def __init__(self):
         self._lock = threading.Lock()
         self._default = None
-        end = core.ms(1000)
-        self._index = np.linspace(0, end, 401).astype(int)
-        self._low_index = np.linspace(core.ms(50), end, 381).astype(int)
+        self._end = core.ms(1000)
+        self._index = np.linspace(0, self._end, 401).astype(int)
 
     @staticmethod
     def _db(power):
@@ -66,12 +65,13 @@ class Preview:
                 trans = core.solve_transition(cfg.early_db, cfg.late_db, cfg)
             except RuntimeError as exc:
                 raise ApiError(422, "solve_failed", str(exc), "config") from exc
+        low_index = np.linspace(core.ms(cfg.early_end_ms), self._end, 381).astype(int)
         return {
             "t_ms": (self._index * 1000 / core.FS).tolist(),
             "current_db": self._db(trans["P_target"][self._index]).tolist(),
             "default_db": self._default,
-            "low_t_ms": (self._low_index * 1000 / core.FS).tolist(),
-            "low_db": self._db(trans["P_late"][self._low_index] * core.lin(cfg.low_rel_db)).tolist(),
+            "low_t_ms": (low_index * 1000 / core.FS).tolist(),
+            "low_db": self._db(trans["P_late"][low_index] * core.lin(cfg.low_rel_db)).tolist(),
             "is_default_profile": cfg.is_default_profile,
             "normalized_config": values,
             "compute_ms": (time.perf_counter() - started) * 1000,
@@ -181,6 +181,7 @@ def bootstrap(no_browser):
         "version": __version__,
         "defaults": dataclasses.asdict(core.ShapeConfig()),
         "ranges": core.CONFIG_RANGES,
+        "profiles": profiles.list_profiles(),
         "preset_seed_pool": modify_brir.PRESET_SEED_POOL,
         "layouts": [{"name": name, "n_channels": spec.n_channels, "speakers": [s.name for s in spec.speakers]}
                     for name, spec in layouts.BUILTIN_LAYOUTS.items()],

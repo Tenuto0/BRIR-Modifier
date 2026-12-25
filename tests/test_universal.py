@@ -25,7 +25,7 @@ import soundfile as sf  # noqa: E402
 from scipy.signal import lfilter  # noqa: E402
 
 import modify_brir  # noqa: E402
-from brir_modifier import core, early_fallback, layouts, verify  # noqa: E402
+from brir_modifier import core, early_fallback, layouts, profiles, verify  # noqa: E402
 from brir_modifier import io as brir_io  # noqa: E402
 
 FS = 48000
@@ -635,9 +635,91 @@ def test_impulcifer_outputs():
         check_ichl_roundtrip(tmp)
 
 
+def test_window_corners():
+    """허용 범위 모서리의 전이 풀이와 원본 반사 배치."""
+    t0 = 1149
+    t = np.arange(core.N - t0) / FS
+    p = np.zeros((core.N, 2))
+    p[t0:] = np.random.default_rng(5).standard_normal((len(t), 2)) * np.exp(-t / 0.08)[:, None]
+    for a in (18.0, 25.0):
+        for b in (max(45.0, a + 25.0), min(65.0, a + 40.0)):
+            for build in (0.0, a + 10.0, b - 10.0):
+                cfg = core.ShapeConfig(itdg_ms=a, early_end_ms=b, buildup_end_ms=build)
+                label = f"a={a} b={b} build={build}"
+                trans = core.solve_transition(cfg.early_db, cfg.late_db, cfg)
+                check(trans["residual_db"] < 1e-8 and all(np.isfinite(v).all() for v in trans.values()),
+                      f"{label}: solve_transition 실패")
+                win = cfg.window
+                for ceiling in (False, True):
+                    er = core.shifted_original_early(p, t0, 0, 0.55, cfg.base_seed, 0, ceiling, 120, win)[0]
+                    head, tail = t0 + core.ms(win.a), t0 + core.ms(win.full_end)
+                    check(np.isfinite(er).all() and np.any(er[head:tail]), f"{label}: 초기반사가 비었거나 NaN")
+                    check(not np.any(er[:head]) and not np.any(er[tail:]), f"{label}: 창 밖에 신호")
+
+    for bad in ({"early_end_ms": 62.0, "itdg_ms": 18.0}, {"buildup_end_ms": 25.0}, {"buildup_end_ms": 45.0},
+                {"plateau_ms": 80.0, "itdg_ms": 25.0, "early_end_ms": 65.0}):
+        expect_error(lambda: core.ShapeConfig(**bad), f"{bad}")
+
+
+def test_profiles_and_legacy():
+    default, hall = (modify_brir.build_config(profile=name) for name in ("default", "large_hall_5m"))
+    check(default == core.ShapeConfig() and default.is_default_profile, "default 프로필이 기본 설정과 다름")
+    check(not hall.uses_legacy_early and not hall.is_default_profile, "대형 홀이 기존 경로로 판정됨")
+    check((default.window.effective_width_ms, hall.window.effective_width_ms) == (30.0, 24.0), "유효 폭이 다름")
+    check(tuple(profiles.get_profile("large_hall_5m")["config"]) == profiles.SHAPE_KEYS, "프로필 필드가 다름")
+    expect_error(lambda: modify_brir.build_config(profile="nope"), "없는 프로필")
+
+    five = {"early_db": -4.0, "late_db": -8.0, "low_rel_db": -9.0, "plateau_ms": 160.0, "decay_t": 0.9}
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "old.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(five, fh)
+        old = modify_brir.build_config(path, profile="large_hall_5m")
+        check(old.early_db == -4.0 and old.itdg_ms == 22.0, "프로필 -> JSON 순서가 다름")
+        old = modify_brir.build_config(path)
+    check(old == core.ShapeConfig(**five) and old.uses_legacy_early and not old.is_default_profile,
+          "기존 5필드 설정의 판정이 다름")
+    check(old.window == core.EarlyWindow(20.0, 50.0, 0.0) and core.air_e_db(old) is None, "기존 창이 다름")
+
+    # 분류 목표 밀도는 유효 폭에 반비례한다
+    x = make_brir(LAYOUT_51, rev_db=-3.0)
+    speakers = LAYOUT_51.active_speakers(x)
+    x_core, _ = brir_io.normalize_to_core(x, FS, LAYOUT_51, speakers)
+    t0s = {sp.name: brir_io.speaker_t0(x_core, sp) for sp in speakers}
+    need = [early_fallback.classify_early_modes(x_core, speakers, t0s, None, target_width_ms=w)["pairs"]["FC"]
+            ["amp_need_db"] for w in (30.0, 24.0)]
+    check(abs((need[1] - need[0]) - 10 * np.log10(30.0 / 24.0)) < 1e-9, f"유효 폭이 반영되지 않음: {need}")
+
+    kernel = direct_hrir(0, 0, FS)
+    for cfg, count in ((default, 505), (hall, 606)):
+        info = early_fallback.synthetic_early(
+            "FL", {"FL": kernel, "FR": kernel}, {}, ["FL", "FR"], {"FL": (-30, 0), "FR": (30, 0)}, 1149, 0,
+            0.55, cfg.base_seed, cfg.window)[2]
+        check(info["reflections_20_60"] == count, f"합성 반사 수 {info['reflections_20_60']} != {count}")
+
+
+def test_large_hall_workers():
+    prep = base_51()[0]
+
+    def run(workers):
+        return run_prepared(prep, modify_brir.build_config(
+            preset="fast", profile="large_hall_5m", seed_pool=2, early_ap_seed_pool=3, early_control_count=20,
+            workers=workers))
+
+    serial, parallel = run(1), run(2)
+    check(serial.late_seeds == parallel.late_seeds and serial.early_ap_seeds == parallel.early_ap_seeds,
+          "workers 1/2 시드가 다름")
+    check(np.array_equal(serial.out_f64, parallel.out_f64), "workers 1/2 출력이 다름")
+    check(abs(serial.peak_limit - (-11.5)) < 1e-12, f"정점 한계 {serial.peak_limit}")
+    verification = verify.verify(serial)
+    invariants_ok(verification)
+    check("buildup" in verification["checks"]["target"], "buildup 검사가 없음")
+
+
 TESTS = [test_ref_early_classify, test_short_t0, test_resample_roundtrip, test_layouts,
          test_synthetic_fallback, test_truncated_300ms, test_long_60hz_mode, test_lfe_modes,
-         test_workers_determinism, test_param_extremes_and_guards, test_impulcifer_outputs]
+         test_workers_determinism, test_param_extremes_and_guards, test_window_corners, test_profiles_and_legacy,
+         test_large_hall_workers, test_impulcifer_outputs]
 
 
 def main():

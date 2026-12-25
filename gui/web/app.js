@@ -5,8 +5,8 @@
   const CUSTOM = "__custom__";
   // good: 추천 범위. 슬라이더 홈에 밝게 표시한다
   const SLIDERS = [
-    { key: "early_db", group: "level", name: "초기 반사", help: "20~50 ms 반사음의 양", good: [-7, -3], step: 0.1, digits: 1, unit: "dB" },
-    { key: "late_db", group: "level", name: "후기 잔향", help: "50 ms 이후 울림의 양", good: [-10, -4], step: 0.1, digits: 1, unit: "dB" },
+    { key: "early_db", group: "level", name: "초기 반사", help: (c) => `${c.itdg_ms}~${c.early_end_ms} ms 반사음의 양`, good: [-7, -3], step: 0.1, digits: 1, unit: "dB" },
+    { key: "late_db", group: "level", name: "후기 잔향", help: (c) => `${c.early_end_ms} ms 이후 울림의 양`, good: [-10, -4], step: 0.1, digits: 1, unit: "dB" },
     { key: "low_rel_db", group: "level", name: "저역 잔향", help: "중역 대비 저역 울림", step: 0.1, digits: 1, unit: "dB" },
     { key: "plateau_ms", group: "time", name: "평탄 구간", help: "잔향이 유지되는 시간", good: [150, 250], step: 1, digits: 0, unit: "ms" },
     { key: "decay_t", group: "time", name: "감쇠 시간", help: "클수록 천천히 사라짐", good: [0.5, 1], step: 0.01, digits: 2, unit: "s" },
@@ -66,7 +66,11 @@
   const inputPath = () => stripQuotes($("input-path").value);
   const outputPath = () => stripQuotes($("output-path").value);
   const layoutArg = () => ($("layout").value === CUSTOM ? stripQuotes($("layout-path").value) : $("layout").value);
-  const signature = () => JSON.stringify([inputPath(), layoutArg(), $("early-mode").value, app.config.early_db]);
+  const signature = () => JSON.stringify([inputPath(), layoutArg(), $("early-mode").value, app.config.early_db,
+    app.config.itdg_ms, app.config.early_end_ms, app.config.buildup_end_ms]);
+  // 프로필이 바꾸는 음향 필드. 부트스트랩 뒤에 채운다
+  let SHAPE_KEYS = [];
+  const activeProfile = () => app.boot.profiles.find((p) => SHAPE_KEYS.every((k) => app.config[k] === p.config[k])) || null;
 
   function element(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -130,9 +134,8 @@
     const onsets = result ? Object.values(result.t0_ms) : [];
     $("rail-input-ms").textContent = onsets.length ? `${Math.min(...onsets).toFixed(1)} ms` : "";
 
-    const isDefault = SLIDERS.every(({ key }) => app.config[key] === app.boot.defaults[key]);
     if (app.previewError) setNode("shape", "설정 오류", "err");
-    else setNode("shape", isDefault ? "기본값" : "사용자 지정", "on");
+    else setNode("shape", activeProfile()?.name || "사용자 지정", "on");
     $("rail-shape-ms").textContent = `${app.config.decay_t.toFixed(2)} s`;
 
     const { status, result: output } = app.server;
@@ -519,15 +522,52 @@
       const row = element("div", { className: "ctl" },
         element("label", { htmlFor: id, textContent: item.name }), slot,
         element("span", { className: "cap" }, number, element("span", { textContent: item.unit })));
-      row.dataset.tip = item.help
-        + (item.good ? ` · 추천 ${minus(String(item.good[0]))} ~ ${minus(String(item.good[1]))} ${item.unit}` : "");
       $(`sliders-${item.group}`).append(row);
-      controls[item.key] = { range, number, slot, ratio, digits: item.digits };
+      controls[item.key] = { range, number, slot, row, item, ratio, digits: item.digits };
     }
-    const fixed = element("div", { className: "ctl" }, element("span", { textContent: "초기 지연" }),
-      element("span", { className: "faint", textContent: "고정값" }), element("span", { className: "fixed", textContent: "20 ms" }));
-    fixed.dataset.tip = "직접음과 첫 반사음 사이의 간격(ITDG)";
-    $("sliders-time").append(fixed);
+    windowRow = element("div", { className: "ctl" }, element("span", { textContent: "초기 지연" }),
+      element("span", { className: "faint window" }), element("span", { className: "fixed" }));
+    $("sliders-time").append(windowRow);
+  }
+
+  let windowRow = null;
+
+  /** 슬라이더 설명과 초기 창 요약 행을 현재 설정에 맞춘다 */
+  function syncWindowText() {
+    for (const { row, item } of Object.values(controls)) {
+      row.dataset.tip = (typeof item.help === "function" ? item.help(app.config) : item.help)
+        + (item.good ? ` · 추천 ${minus(String(item.good[0]))} ~ ${minus(String(item.good[1]))} ${item.unit}` : "");
+    }
+    const { itdg_ms: start, early_end_ms: end, buildup_end_ms: build, air_start_hz: airHz, air_max_db: airDb } = app.config;
+    const parts = [`반사 ${start}~${end} ms`];
+    if (build > 0) parts.push(`빌드업 ~${build} ms`);
+    if (airDb < 0) parts.push("공기 흡수");
+    const [, summary, value] = windowRow.children;
+    summary.textContent = parts.join(" · ");
+    value.textContent = `${start} ms`;
+    windowRow.dataset.tip = `직접음과 첫 반사음 사이의 간격(ITDG) · ${parts.join(" · ")}`
+      + (airDb < 0 ? ` (${airHz / 1000} kHz부터, 최대 ${minus(String(airDb))} dB)` : "");
+  }
+
+  function renderProfiles() {
+    const box = $("profiles");
+    if (!box.children.length) {
+      box.replaceChildren(...app.boot.profiles.map((profile) => {
+        const spec = (term, text) => element("span", { className: "profile-spec" },
+          element("span", { textContent: term }), element("span", { textContent: text }));
+        const card = element("button", { type: "button", className: "profile" },
+          element("span", { className: "profile-name", textContent: profile.name }),
+          spec("공간", profile.room_size), spec("음원 거리", profile.distance), spec("잔향", profile.reverb_time));
+        card.dataset.tip = profile.note;
+        // workers, seed_pool 같은 계산 설정은 유지한다
+        card.addEventListener("click", () => replaceConfig({ ...app.config, ...profile.config }));
+        return card;
+      }));
+    }
+    const active = activeProfile();
+    [...box.children].forEach((card, index) => {
+      card.setAttribute("aria-pressed", String(app.boot.profiles[index] === active));
+    });
   }
 
   function syncControls() {
@@ -537,7 +577,9 @@
       number.value = app.config[key].toFixed(digits);
       slot.style.setProperty("--p", ratio(app.config[key]));
     }
-    $("reset-shape").disabled = SLIDERS.every(({ key }) => app.config[key] === defaults[key]);
+    syncWindowText();
+    renderProfiles();
+    $("reset-shape").disabled = SHAPE_KEYS.every((key) => app.config[key] === defaults[key]);
     $("reset-all").disabled = Object.keys(defaults).every((key) => app.config[key] === defaults[key]);
     const preset = Object.keys(presets).find((name) => presets[name] === app.config.seed_pool);
     $("seed-preset").value = preset || "custom";
@@ -657,11 +699,20 @@
         nodes.push(svgNode("path", { class: `curve ${name}`, d, "clip-path": "url(#plot)" }));
       }
     }
+    // 곡선과 같은 설정의 창을 그린다
+    const shape = app.preview?.normalized_config ?? app.config;
+    const { itdg_ms: start, buildup_end_ms: build } = shape;
     nodes.push(svgNode("rect", {
-      class: "shade", x: x(0), y: box.top, width: x(20) - x(0), height: box.bottom - box.top,
+      class: "shade", x: x(0), y: box.top, width: x(start) - x(0), height: box.bottom - box.top,
     }));
-    nodes.push(svgNode("line", { class: "fixed", x1: x(20), x2: x(20), y1: box.top, y2: box.bottom }));
-    nodes.push(svgNode("text", { class: "fixed-label", x: x(20) + 6, y: box.top + 13 }, "20 ms"));
+    if (build > 0) {
+      nodes.push(svgNode("rect", {
+        class: "buildup", x: x(start), y: box.top, width: x(build) - x(start), height: box.bottom - box.top,
+      }));
+    }
+    nodes.push(svgNode("line", { class: "fixed", x1: x(start), x2: x(start), y1: box.top, y2: box.bottom }));
+    nodes.push(svgNode("text", { class: "fixed-label", x: x(start) + 6, y: box.top + 13 },
+      build > 0 ? `${start} ms · 빌드업 ~${build} ms` : `${start} ms`));
     nodes.push(svgNode("g", { id: "cursor" }));
     svg.replaceChildren(...nodes);
   }
@@ -836,7 +887,7 @@
 
     $("reset-all").addEventListener("click", () => replaceConfig(app.boot.defaults));
     $("reset-shape").addEventListener("click", () => {
-      const restored = Object.fromEntries(SLIDERS.map(({ key }) => [key, app.boot.defaults[key]]));
+      const restored = Object.fromEntries(SHAPE_KEYS.map((key) => [key, app.boot.defaults[key]]));
       replaceConfig({ ...app.config, ...restored });
     });
     $("seed-preset").addEventListener("change", () =>
@@ -905,6 +956,7 @@
     // workers는 소리 설정이 아니다. GUI의 기본값(초기값, 전체 기본값)만 권장 프로세스 수로 둔다
     app.boot.defaults = { ...app.boot.defaults, workers: app.boot.recommended_workers };
     app.config = { ...app.boot.defaults };
+    SHAPE_KEYS = Object.keys(app.boot.profiles[0].config);
     for (const item of app.boot.layouts) {
       $("layout").append(element("option", { value: item.name, textContent: `${item.name} (${item.n_channels}ch)` }));
     }

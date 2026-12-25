@@ -27,7 +27,18 @@
 | `--low-rel-db` | `low_rel_db` | -7.0 | -12 ~ -2 |
 | `--plateau-ms` | `plateau_ms` | 200 | 80 ~ 350 |
 | `--decay-t` | `decay_t` | 0.72 | 0.35 ~ 1.5 |
-| 없음 | `itdg_ms` | 20 | **20 고정** |
+| `--itdg-ms` | `itdg_ms` | 20 | 18 ~ 25 |
+| `--early-end-ms` | `early_end_ms` | 50 | 45 ~ 65 (`itdg_ms`보다 25 ~ 40 뒤) |
+| `--buildup-end-ms` | `buildup_end_ms` | 0 | 0 또는 `itdg_ms+10` ~ `early_end_ms-10` |
+| `--air-start-hz` | `air_start_hz` | 4000 | 2000 ~ 12000 |
+| `--air-max-db` | `air_max_db` | 0 | -3 ~ 0 |
+| `--early-peak-rel-db` | `early_peak_rel_db` | -8.5 | -12 ~ -6 |
+
+`plateau_ms`는 `early_end_ms + 20` 이상이어야 한다.
+
+## 공간 프로필
+
+`--profile default`(중형 홀, 기본) 또는 `--profile large_hall_5m`(대형 홀 5m, 에코 억제). `large_hall_5m`은 `early_db -3.5`, `late_db -5.6`, `itdg_ms 22`, `early_end_ms 60`, `buildup_end_ms 50`, `air_max_db -3`, `early_peak_rel_db -8`이다.
 
 실패하기 어려운 시작 범위: `early_db` -7~-3, `late_db` -10~-4, `plateau_ms` 150~250, `decay_t` 0.5~1.0. 범위 안이어도 `target` 검증은 미달할 수 있다.
 
@@ -37,7 +48,7 @@
 {"late_db": -7.0, "decay_t": 0.65, "seed_pool": 12}
 ```
 
-적용 순서는 JSON → `--preset` → 명령행 값이다. `--preset fast`는 `seed_pool`만 12에서 4로 줄이며 결과가 `quality`와 달라진다.
+적용 순서는 `--profile` → JSON → `--preset` → 명령행 값이다. `--preset fast`는 `seed_pool`만 12에서 4로 줄이며 결과가 `quality`와 달라진다.
 
 ## 재생 환경
 
