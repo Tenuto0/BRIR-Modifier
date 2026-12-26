@@ -31,7 +31,7 @@ def app_version():
             return m.group(1)
     except OSError:
         pass
-    return "0.1.0-beta.3"
+    return "0.1.0-beta.4"
 
 
 def missing_packages():

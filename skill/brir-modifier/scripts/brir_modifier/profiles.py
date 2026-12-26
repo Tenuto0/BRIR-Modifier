@@ -35,6 +35,20 @@ PROFILES = (
             "air_start_hz": 4000.0, "air_max_db": -3.0, "early_peak_rel_db": -8.0,
         },
     },
+    {
+        "id": "large_theater",
+        "name": "Large Theater",
+        "room_size": "20 × 20 × 8 m",
+        "distance": "3.0 ~ 4.0 m",
+        "reverb_time": "T60 ~0.81 s",
+        "note": "흡음이 잘 된 대형 시어터 · 등가 공간 및 잔향 시간 추정치(실청 승인 기준 아님)",
+        "config": {
+            "early_db": -5.0, "late_db": -7.0, "low_rel_db": -12.0,
+            "plateau_ms": 170.0, "decay_t": 0.72,
+            "itdg_ms": 22.0, "early_end_ms": 60.0, "buildup_end_ms": 50.0,
+            "air_start_hz": 4000.0, "air_max_db": -3.0, "early_peak_rel_db": -8.0,
+        },
+    },
 )
 
 SHAPE_KEYS = tuple(PROFILES[0]["config"])

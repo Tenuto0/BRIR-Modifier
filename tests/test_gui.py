@@ -573,7 +573,7 @@ def test_profiles():
     with running_server() as (_, client):
         boot = client.get("/api/bootstrap")
         found = boot["profiles"]
-        check([p["id"] for p in found] == ["default", "large_hall_5m"], f"프로필 목록: {found}")
+        check([p["id"] for p in found] == ["default", "large_hall_5m", "large_theater"], f"프로필 목록: {found}")
         keys = set(found[0]["config"])
         for profile in found:
             for key in ("name", "room_size", "distance", "reverb_time", "note"):
@@ -586,6 +586,13 @@ def test_profiles():
         got = reply["normalized_config"]
         check((got["itdg_ms"], got["early_end_ms"], got["buildup_end_ms"]) == (22.0, 60.0, 50.0), f"창: {got}")
         check(reply["is_default_profile"] is False and reply["low_t_ms"][0] == 60.0, "대형 홀 미리보기가 다름")
+
+        reply = client.post("/api/preview", {"config": found[2]["config"]})
+        got = reply["normalized_config"]
+        expected = {"early_db": -5.0, "late_db": -7.0, "low_rel_db": -12.0, "plateau_ms": 170.0,
+                    "itdg_ms": 22.0, "early_end_ms": 60.0, "buildup_end_ms": 50.0}
+        check(all(got[k] == v for k, v in expected.items()), f"대형 시어터 설정: {got}")
+        check(reply["is_default_profile"] is False and reply["low_t_ms"][0] == 60.0, "대형 시어터 미리보기가 다름")
 
         old = {"early_db": -4.0, "late_db": -8.0, "low_rel_db": -9.0, "plateau_ms": 160, "decay_t": 0.9}
         got = client.post("/api/preview", {"config": old})["normalized_config"]

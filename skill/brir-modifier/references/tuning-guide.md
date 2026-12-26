@@ -38,7 +38,7 @@
 
 ## 공간 프로필
 
-`--profile default`(Medium Hall, 기본) 또는 `--profile large_hall_5m`(Large Hall). `large_hall_5m`은 `early_db -3.5`, `late_db -5.6`, `itdg_ms 22`, `early_end_ms 60`, `buildup_end_ms 50`, `air_max_db -3`, `early_peak_rel_db -8`이다.
+`--profile default`(Medium Hall, 기본), `--profile large_hall_5m`(Large Hall) 또는 `--profile large_theater`(Large Theater). `large_hall_5m`은 `early_db -3.5`, `late_db -5.6`, `itdg_ms 22`, `early_end_ms 60`, `buildup_end_ms 50`, `air_max_db -3`, `early_peak_rel_db -8`이다. `large_theater`는 `early_db -5`, `late_db -7`, `low_rel_db -12`, `plateau_ms 170`, `itdg_ms 22`, `early_end_ms 60`, `buildup_end_ms 50`, `air_max_db -3`, `early_peak_rel_db -8`이다.
 
 실패하기 어려운 시작 범위: `early_db` -7~-3, `late_db` -10~-4, `plateau_ms` 150~250, `decay_t` 0.5~1.0. 범위 안이어도 `target` 검증은 미달할 수 있다.
 

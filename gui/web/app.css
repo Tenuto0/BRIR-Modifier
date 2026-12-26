@@ -230,7 +230,7 @@ h2 { margin: 24px 0 6px; font-size: 14px; font-weight: 600; color: var(--ink); }
 
 /* 공간 프로필 카드 */
 .profiles {
-  display: grid; flex: none; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; margin-bottom: 12px;
+  display: grid; flex: none; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 12px;
 }
 .profile {
   display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 10px 14px; border: 1px solid var(--line);
