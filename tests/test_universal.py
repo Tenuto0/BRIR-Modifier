@@ -165,7 +165,8 @@ def test_ref_profiles():
     workers = core.recommended_workers()
     configs = {"default": core.ShapeConfig(workers=workers),
                "legacy": dataclasses.replace(verify.LEGACY_REF_CONFIG, workers=workers),
-               "expand": core.ShapeConfig(base_seed=20261226, workers=workers)}
+               "expand": core.ShapeConfig(base_seed=20261226, workers=workers),
+               "low_ild": core.ShapeConfig(low_ild=True, workers=workers)}
     with tempfile.TemporaryDirectory() as tmp:
         for name, cfg in configs.items():
             report, result = modify_brir.shape_file(ref_input, os.path.join(tmp, f"{name}.wav"), config=cfg,
@@ -173,7 +174,7 @@ def test_ref_profiles():
             if name == "legacy":
                 check(result.low_repr_mode == "reference_fixed", f"low_repr_mode: {result.low_repr_mode}")
             pools = [x["pool_evaluated"] for x in result.early_seed_selection if "selected_seeds" in x]
-            if name == "default":  # 기본 시드는 지연 확장 없이 기존 선택을 유지한다
+            if name in ("default", "low_ild"):  # 기본 시드는 지연 확장 없이 기존 선택을 유지한다
                 check(pools and set(pools) == {12}, f"기본 시드의 pool_evaluated: {pools}")
             elif name == "expand":
                 check(max(pools, default=0) > 12, f"지연 확장이 일어나지 않음: {pools}")
@@ -722,6 +723,44 @@ def test_room_design_and_long_ir():
     expect_error(lambda: acoustics.design_room(19.0, 19.0, 7.6, 3.8, float("nan")), "NaN 잔향")
     expect_error(lambda: core.ShapeConfig(room_width_m=5.0), "치수 일부만 지정")
 
+    # 대형 홀은 자동 설계 상한에 걸린다
+    for space in ((30.0, 25.0, 12.0, 8.0, 1.8), (35.0, 35.0, 14.0, 10.0, 2.0)):
+        values = acoustics.design_room(*space)["values"]
+        check((values["itdg_ms"], values["early_end_ms"], values["buildup_end_ms"]) == (28.0, 80.0, 56.0),
+              f"{space}: 자동 설계 상한 {values}")
+
+    # 코너와 소형~대형 공간 x 잔향 격자: 창 불변식, 유효한 설정, 전이 풀이, 초기/후기 밀도 융기
+    rooms = ((3.0, 3.0, 2.2, 0.8), (5.0, 4.0, 2.5, 1.5), (8.0, 6.0, 3.0, 2.5), (12.0, 10.0, 4.0, 3.0),
+             (19.0, 19.0, 7.6, 3.8), (24.0, 20.0, 9.0, 5.0), (19.0, 19.0, 16.0, 4.0), (30.0, 25.0, 12.0, 8.0),
+             (35.0, 35.0, 14.0, 10.0), (40.0, 40.0, 20.0, 15.0))
+    grid = [room + (t,) for room in rooms for t in (0.25, 0.35, 0.5, 0.72, 1.0, 1.5, 1.8, 2.5)]
+    corners = [(24.0, 20.0, 9.0, 5.0, 0.35), (19.0, 19.0, 16.0, 4.0, 0.25), (5.0, 4.0, 2.5, 1.5, 1.0)]
+    for space in corners + grid:
+        values = acoustics.design_room(*space)["values"]
+        a, b, build = values["itdg_ms"], values["early_end_ms"], values["buildup_end_ms"]
+        check(10.0 <= a <= acoustics.ITDG_MAX_MS and 30.0 <= b <= acoustics.EARLY_END_MAX_MS
+              and a + 10.0 <= build <= b - 10.0 and build - a <= acoustics.BUILDUP_MAX_MS,
+              f"{space}: 창 불변식 itdg={a} end={b} build={build}")
+        cfg = core.ShapeConfig(**values)
+        trans = core.solve_transition(cfg.early_db, cfg.late_db, cfg)
+        check(trans["residual_db"] < 1e-8, f"{space}: 전이 풀이 잔차 {trans['residual_db']}")
+        # 후기 시작 밀도 = 전이 구간 끝(trans_b)의 P_late. 풀이가 전이 보간의 끝점으로 쓰는 값이다
+        late_start = np.interp(cfg.window.trans_b / 1000.0, trans["t"], trans["P_late"])
+        bulge = 10.0 * np.log10(trans["P_early"] / late_start)
+        check(bulge <= 13.0, f"{space}: 초기/후기 밀도 융기 {bulge:.2f} dB")
+
+    # 잔향이 길어지면 초기-후기 레벨 차는 늘지 않는다. 범위에 잘린 점은 에너지 재분배 때문에 제외한다
+    for room in ((5.0, 4.0, 2.5, 1.5), (19.0, 19.0, 7.6, 3.8), (24.0, 20.0, 9.0, 5.0), (30.0, 25.0, 12.0, 8.0)):
+        diffs = []
+        for t in np.linspace(0.25, 2.5, 46):
+            design = acoustics.design_room(*room, float(t))
+            early, late = design["values"]["early_db"], design["values"]["late_db"]
+            if not design["saturated"] and -18.0 < early < 6.0 and -20.0 < late < 6.0:
+                diffs.append(early - late)
+        # 각 값은 0.1 dB로 반올림되므로 0.2 dB까지 허용한다. 누적 상승도 같은 한계다
+        rise = max((d - min(diffs[:i + 1]) for i, d in enumerate(diffs)), default=0.0)
+        check(len(diffs) >= 10 and rise <= 0.2 + 1e-9, f"{room}: early-late 단조성 n={len(diffs)} rise={rise:.2f}")
+
     # 확장 창의 원본 반사 배치와 100ms를 넘는 대조군 버퍼
     t0 = 1149
     p = np.zeros((core.N, 2))
@@ -812,6 +851,12 @@ def test_profiles_and_legacy():
           "기존 5필드 설정의 판정이 다름")
     check((old.early_db, old.itdg_ms, old.early_end_ms, old.buildup_end_ms) == (-4.0, 22.0, 60.0, 50.0),
           "5필드가 새 기본값 위에 덮이지 않음")
+    check(default.low_ild is False and old.low_ild is False, "low_ild 기본값이 False가 아님")
+    for flags, want in (([], None), (["--low-ild"], True), (["--no-low-ild"], False)):
+        got = modify_brir.parse_args(["in.wav", "out.wav", *flags]).low_ild
+        check(got is want, f"{flags}: low_ild {got!r}")
+    for bad in ("true", 1, 0.0):
+        expect_error(lambda: modify_brir.build_config(low_ild=bad), f"low_ild={bad!r}", kind=TypeError)
 
     # 분류 목표 밀도는 유효 폭에 반비례한다
     x = make_brir(LAYOUT_51, rev_db=-3.0)
@@ -950,7 +995,8 @@ def test_low_ild_edges():
     layout = layouts.BUILTIN_LAYOUTS["stereo-4ch"]
     # 60Hz 0.02는 잘린 직접음 창에서 150~400Hz로 새는 에너지를 FIR이 바꾸지 못해 4회 안에 수렴하지 않는다(무보정)
     for ild_db, mode60 in ((0.0, 0.0), (-3.0, 0.0), (6.0, 0.0), (6.0, 0.005), (6.0, 0.02)):
-        result = run_prepared(prepare_core(ild_brir(layout, ild_db, mode60), FS, layout))
+        result = run_prepared(prepare_core(ild_brir(layout, ild_db, mode60), FS, layout),
+                              dataclasses.replace(quick_config(), low_ild=True))
         verification = verify.verify(result)
         fallback = mode60 == 0.02
         for c in result.plan.active:
@@ -977,6 +1023,19 @@ def test_low_ild_edges():
         check(verification["checks"]["advisory"].get("low_ild_clamped") == (False if ild_db != 0.0 else None),
               f"{ild_db}/{mode60}: low_ild_clamped advisory")
         check(not any("low_ild_clamped" in f for f in verification["failures"]), "advisory가 failures에 들어감")
+
+    # 기본값(low_ild=False)은 보정하지 않고 원본 ILD를 보존한다
+    for ild_db in (6.0, -3.0):
+        result = run_prepared(prepare_core(ild_brir(layout, ild_db), FS, layout))
+        verification = verify.verify(result)
+        for c in result.plan.active:
+            info, keys = result.low_ild_info[c], verification["channels"][c]["pass"]
+            label = f"끔 ILD {ild_db:+.0f} dB, {c}: {info}"
+            check(not info["applied"] and not info["eligible"] and info["reason"] == "비활성", f"비활성 상태 {label}")
+            check((info["gain_l_db"], info["gain_r_db"]) == (0.0, 0.0), f"이득 {label}")
+            check(info["ild_after_db"] == info["ild_before_db"], f"ILD 보존 {label}")
+            check("low_ild_target" not in keys and keys["low_ild_preserve"], f"검증 항목 {label}")
+        check("low_ild_clamped" not in verification["checks"]["advisory"], f"끔 {ild_db}: low_ild_clamped advisory")
 
     pair = ild_brir(layout, 6.0)[:, :2]
     pair = np.concatenate([pair, np.zeros((core.N - len(pair), 2))])

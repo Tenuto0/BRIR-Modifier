@@ -16,6 +16,9 @@ ROOM_RANGES = {
 ITDG_WALL_FACTOR = 0.80
 MIX_TIME_FACTOR = 1.10
 EARLY_LATE_DENSITY_K = 5.9
+ITDG_MAX_MS = 28.0       # 자동 설계 ITDG 상한(수동 설정 범위 10~35ms는 유지)
+EARLY_END_MAX_MS = 80.0  # 자동 설계 초기 반사 끝 상한(C80 경계; 수동 범위 30~90ms는 유지)
+BUILDUP_MAX_MS = 28.0    # 심리음향적 상승 완충 구간 상한(기본값 50-22=28ms 기준, t^2 밀도 법칙 아님)
 EQ_TOP_HZ = 1000.0 * 2.0 ** (11 / 3)  # EQ가 실제로 제어하는 최고 대역
 
 
@@ -154,12 +157,12 @@ def design_room(width_m, depth_m, height_m, distance_m, reverb_s, *, base_values
     E_rev = (r / d_c) ** 2
     itdg_raw = ITDG_WALL_FACTOR * min(math.hypot(r, 2.0 * max(H - 1.2, 0.3)) - r,
                                       math.hypot(r, min(W, D)) - r) / 343.0 * 1000.0
-    itdg_ms = _round_half(max(10.0, min(35.0, itdg_raw)))
+    itdg_ms = _round_half(max(10.0, min(ITDG_MAX_MS, itdg_raw)))
     t_mp = 20.0 * (V / S) + 12.0
     early_end_ms = _round_half(max(max(30.0, itdg_ms + 20.0),
-                                   min(min(90.0, itdg_ms + 55.0), MIX_TIME_FACTOR * t_mp)))
+                                   min(min(EARLY_END_MAX_MS, itdg_ms + 55.0), MIX_TIME_FACTOR * t_mp)))
     w_er = early_end_ms - itdg_ms
-    buildup_end_ms = _round_half(max(itdg_ms + 10.0, min(early_end_ms - 10.0, itdg_ms + 0.74 * w_er)))
+    buildup_end_ms = _round_half(min(early_end_ms - 10.0, itdg_ms + BUILDUP_MAX_MS))
     plateau_ms = float(round(max(early_end_ms + 20.0,
                                  min(350.0, early_end_ms + 20.0 + 0.55 * max(early_end_ms - 25.0, 0.0)))))
     L_early = 343.0 * (itdg_ms + early_end_ms) / 2000.0
@@ -169,7 +172,9 @@ def design_room(width_m, depth_m, height_m, distance_m, reverb_s, *, base_values
     early_peak_rel_db = round(max(-12.0, min(-6.0, 5.8 - 10.0 * math.log10(tau_eff_ms))), 1)
     tau_early = tau_eff_ms / 1000.0
     tau_late = (plateau_ms - early_end_ms) / 1000.0 + decay_t / (6.0 * math.log(10.0))
-    f_early = (EARLY_LATE_DENSITY_K * tau_early) / (EARLY_LATE_DENSITY_K * tau_early + tau_late)
+    f_density = (EARLY_LATE_DENSITY_K * tau_early) / (EARLY_LATE_DENSITY_K * tau_early + tau_late)
+    f_decay = 1.0 - math.exp(-6.0 * math.log(10.0) * (early_end_ms / 1000.0) / decay_t)
+    f_early = min(f_decay, f_density)
 
     e_lo, e_hi = early_bounds
     l_lo, l_hi = late_bounds

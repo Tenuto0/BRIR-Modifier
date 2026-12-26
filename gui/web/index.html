@@ -153,7 +153,7 @@
         <div id="sliders-time"></div>
       </div>
       <details class="advanced-window">
-        <summary>초기 창 · 공기 흡수 세부 설정</summary>
+        <summary id="advanced-summary">초기 창 · 공기 흡수 · 저역 ILD</summary>
         <div class="controls">
           <div id="sliders-window"></div>
           <div id="sliders-air"></div>
@@ -234,7 +234,7 @@
           <button type="button" class="btn" id="reset-all">전체 기본값</button>
         </div>
         <p id="hidden-info" class="faint hint" hidden></p>
-        <p class="faint hint">기준 9.1.4 외의 입력과 synthetic 폴백은 아직 실제 청취로 확인하지 않았습니다.</p>
+        <p class="faint hint">현재 기본값(low_ild=false)은 자동 검증만 통과했고 실청 미확인입니다. 실청 확인(2026-12-26)은 기준 9.1.4 입력에서 현재 기본값에 저역 ILD 보정을 켠 설정(low_ild=true)만 했습니다. 기준 9.1.4 외의 입력과 synthetic 폴백도 실청 미확인입니다.</p>
       </div>
     </section>
   </main>

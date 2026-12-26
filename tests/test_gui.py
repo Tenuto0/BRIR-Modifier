@@ -380,6 +380,13 @@ def test_config_defaults_and_preservation():
         got = client.post("/api/preview", {"config": hidden})["normalized_config"]
         check(got == dict(default, **hidden), f"숨은 필드가 보존되지 않음: {got}")
 
+        reply = client.post("/api/preview", {"config": {"low_ild": True}})
+        check(reply["normalized_config"]["low_ild"] is True and reply["is_default_profile"] is False,
+              f"low_ild 켬 미리보기: {reply['normalized_config']}")
+        for bad in ("yes", 1):
+            error = client.post("/api/preview", {"config": {"low_ild": bad}}, expect=422)
+            check(error["code"] == "invalid_config", f"low_ild={bad!r}: {error}")
+
 
 ROOM_KEYS = ("width_m", "depth_m", "height_m", "volume_m3", "distance_m", "dc_m", "r_over_dc", "dc_label", "drr_db",
              "t30_eff_s", "alpha_bar", "ceiling_itdg_ms", "decay_by_hz", "q_assumed", "aspect_ratio")
@@ -621,7 +628,7 @@ def test_layout_candidates_and_renamed_30ch():
 def test_default_shape():
     wanted = {"early_db": -4.5, "late_db": -5.5, "low_rel_db": -12.0, "plateau_ms": 100.0, "decay_t": 1.0,
               "freq_decay": 1.0, "itdg_ms": 22.0, "early_end_ms": 60.0, "buildup_end_ms": 50.0,
-              "air_start_hz": 4000.0, "air_max_db": -3.0, "early_peak_rel_db": -8.0}
+              "air_start_hz": 4000.0, "air_max_db": -3.0, "early_peak_rel_db": -8.0, "low_ild": False}
     with running_server() as (_, client):
         boot = client.get("/api/bootstrap")
         check(boot["shape_keys"] == list(core.SHAPE_KEYS), f"shape_keys: {boot['shape_keys']}")
@@ -670,6 +677,10 @@ def test_room_designer():
               f"기본 공간: {reply['achieved_distance_m']}")
         check(reply["preview"]["is_default_profile"] is False, "명시 공간이 기본 프로필로 판정됨")
 
+        reply = design(config=dict(default, low_ild=True))
+        consistent(reply)
+        check(reply["config"]["low_ild"] is True, f"low_ild가 보존되지 않음: {reply['config']}")
+
         # 초기 반사가 상한에 걸리면 남은 에너지를 후기에 실어 거리를 유지한다
         reply = design({"width_m": 12, "depth_m": 12, "height_m": 4, "distance_m": 8, "reverb_s": 0.5})
         consistent(reply)
@@ -706,6 +717,8 @@ def test_inspect_key_window():
     for change in ({"itdg_ms": 21.0}, {"early_end_ms": 62.0}, {"buildup_end_ms": 35.0}):
         key = gui_jobs.make_inspect_key("in.wav", "auto", "auto", core.ShapeConfig(**change))
         check(key != base, f"{change}: 진단 키가 그대로")
+    check(gui_jobs.make_inspect_key("in.wav", "auto", "auto", core.ShapeConfig(low_ild=True)) == base,
+          "low_ild가 진단 키를 바꿈")
     with tempfile.TemporaryDirectory() as tmp, fake_cli(tmp), running_server() as (_, client):
         src, out = os.path.join(tmp, "in.wav"), os.path.join(tmp, "out.wav")
         write_text(src, "target_miss")

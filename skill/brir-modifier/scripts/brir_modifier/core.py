@@ -40,7 +40,7 @@ CONFIG_RANGES = {"early_db": (-18.0, 6.0), "late_db": (-20.0, 6.0), "low_rel_db"
 
 # ShapeConfig 중 소리를 정하는 필드. 시드와 workers 같은 계산 설정은 넣지 않는다
 SHAPE_KEYS = ("early_db", "late_db", "low_rel_db", "plateau_ms", "decay_t", "itdg_ms", "early_end_ms",
-              "buildup_end_ms", "air_start_hz", "air_max_db", "early_peak_rel_db", "freq_decay")
+              "buildup_end_ms", "air_start_hz", "air_max_db", "early_peak_rel_db", "freq_decay", "low_ild")
 # 명시 공간 치수(m). 셋 다 0이면 설정에서 추정한다
 ROOM_KEYS = ("room_width_m", "room_depth_m", "room_height_m")
 
@@ -143,8 +143,11 @@ class ShapeConfig:
     room_width_m: float = 0.0
     room_depth_m: float = 0.0
     room_height_m: float = 0.0
+    low_ild: bool = False  # 150~400Hz 직접음 저역 ILD 보정(기본 끔)
 
     def __post_init__(self):
+        if not isinstance(self.low_ild, bool):
+            raise TypeError(f"low_ild는 불리언이어야 합니다: {self.low_ild!r}")
         for key, (lo, hi) in CONFIG_RANGES.items():
             if not lo <= getattr(self, key) <= hi:
                 raise ValueError(f"{key}는 {lo} ~ {hi} 범위여야 합니다: {getattr(self, key)}")
@@ -179,7 +182,7 @@ class ShapeConfig:
     @property
     def is_legacy_default(self) -> bool:
         """이전 기본값인지. 기존 정점 한계와 검증 하한을 쓴다."""
-        # air_start_hz는 air_max_db가 0이면 쓰이지 않고, freq_decay는 판정에 넣지 않는다
+        # air_start_hz는 air_max_db가 0이면 쓰이지 않고, freq_decay, low_ild는 판정에 넣지 않는다
         return (self.early_db == -5.0 and self.late_db == -6.0 and self.low_rel_db == -12.0
                 and self.plateau_ms == 200.0 and self.decay_t == 0.72 and self.uses_legacy_early
                 and self.early_peak_rel_db == -8.5 and all(getattr(self, k) == 0.0 for k in ROOM_KEYS))
@@ -857,7 +860,7 @@ def itd_us(seg, key="ild", nfft=1 << 14):
     return itd_from_filtered(bp(seg, key), FS, nfft)
 
 
-def correct_low_ild(dry, t0, az, el, is_center, r_m):
+def correct_low_ild(dry, t0, az, el, is_center, r_m, enabled=True):
     """150~400Hz 직접음 ILD를 거리 r_m의 강체 구 목표로 옮긴다(양귀 합 에너지 유지). 반환: (기록, 귀별 이득).
 
     이득이 ILD_MAX_DB를 넘으면 목표를 현재 값 쪽으로 당긴다(clamped). alpha는 현재 값에서 목표까지 간 비율이다.
@@ -866,7 +869,7 @@ def correct_low_ild(dry, t0, az, el, is_center, r_m):
     local = dry[:n + ILD_M]
     p = band_power(direct_window(local, t0))
     cur_db = db(p[0] / p[1])
-    eligible = (not is_center) and abs(np.cos(np.radians(el)) * np.sin(np.radians(abs(az)))) >= 0.05
+    eligible = enabled and (not is_center) and abs(np.cos(np.radians(el)) * np.sin(np.radians(abs(az)))) >= 0.05
 
     def solve(goal_lr_db):
         """좌우 ILD가 goal_lr_db가 되는 귀별 이득. 반환: (이득, 결과 대역 에너지, 귀별 잔차 dB)."""
@@ -886,7 +889,8 @@ def correct_low_ild(dry, t0, az, el, is_center, r_m):
         return g, q, 10 * np.log10(want / q)
 
     gains, q, alpha = np.zeros(2), p, 0.0
-    target_db, applied, clamped, converged, reason = None, False, False, True, None
+    target_db, applied, clamped, converged = None, False, False, True
+    reason = None if enabled else "비활성"
     if eligible:
         side = acoustics.rigid_sphere_ild_150_400(az, el, r_m)
         target_db = side if az < 0 else -side
@@ -2230,7 +2234,8 @@ class Synth:
             t0 = t0s[c]
             pair = np.ascontiguousarray(plan.pair(x, c))
             dry_raw, xhp, parts = split_direct(pair, t0, cfg.window)
-            ild_info, low_gains = correct_low_ild(dry_raw, t0, plan.az[c], plan.el[c], plan.is_center(c), r_m)
+            ild_info, low_gains = correct_low_ild(dry_raw, t0, plan.az[c], plan.el[c], plan.is_center(c), r_m,
+                                                  enabled=cfg.low_ild)
             state = self._dry_state(c, dry_raw, low_gains, np.zeros(2), pair)
             return {"dry_raw": dry_raw, "kernel": kernel_of(xhp, t0),  # 원본에서 뽑으므로 dry 갱신 뒤에도 그대로
                     "sources": early_sources(parts, t0, cfg.window), "ild_info": ild_info,

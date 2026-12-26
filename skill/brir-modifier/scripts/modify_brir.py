@@ -18,6 +18,7 @@ from brir_modifier import io as brir_io  # noqa: E402
 
 PRESET_SEED_POOL = {"quality": 12, "fast": 4}
 INT_FIELDS = ("base_seed", "seed_pool", "early_ap_seed_pool", "early_control_count", "workers")
+BOOL_FIELDS = ("low_ild",)
 
 
 def load_config(path):
@@ -43,7 +44,7 @@ def build_config(config_path=None, preset=None, *, loaded=None, **overrides):
     if preset:
         values["seed_pool"] = PRESET_SEED_POOL[preset]
     values.update({k: v for k, v in overrides.items() if v is not None})
-    values = {k: int(v) if k in INT_FIELDS else float(v) for k, v in values.items()}
+    values = {k: v if k in BOOL_FIELDS else int(v) if k in INT_FIELDS else float(v) for k, v in values.items()}
     return core.ShapeConfig(**values)
 
 
@@ -186,6 +187,8 @@ def parse_args(argv=None):
                  "buildup-end-ms", "air-start-hz", "air-max-db", "early-peak-rel-db", "freq-decay",
                  "room-width-m", "room-depth-m", "room-height-m"):
         p.add_argument(f"--{name}", type=float)
+    p.add_argument("--low-ild", action=argparse.BooleanOptionalAction, default=None,
+                   help="150~400 Hz 직접음 저역 ILD 보정 켜기/끄기 (기본 끔)")
     p.add_argument("--early-mode", default="auto", choices=("auto", "shift", "ceil", "synthetic"))
     p.add_argument("--head", default="trim", choices=("trim", "full"))
     p.add_argument("--preset", choices=tuple(PRESET_SEED_POOL), help="생략하면 quality")

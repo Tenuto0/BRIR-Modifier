@@ -47,7 +47,7 @@
 ## 직접음
 
 - 저역(120~250 Hz 아래)은 전체 길이를 유지하고, 중역은 `t0+12~15 ms`, 고역(400~700 Hz 위)은 `t0+5~7 ms`에서 닫는다.
-- 150~400 Hz 직접음 ILD는 거리 연동 강체 구 물리 목표 ILD로 보정한다(ITD 보존, [저역 ILD 보정](#저역-ild-보정)).
+- 150~400 Hz 직접음 ILD는 기본적으로 원본을 보존한다. `low_ild=true`이면 거리 연동 강체 구 물리 목표 ILD로 보정한다(ITD 보존, [저역 ILD 보정](#저역-ild-보정)).
 - 500 Hz~2 kHz는 좌우 쌍의 총 ILD가 원본 +0.45 dB를 넘을 때만 줄인다. 직접음 ILD 순서를 보호한다.
 - 위쪽 대역은 `t0+15~45 ms`에 0으로 줄고, 120~150 Hz 아래 꼬리는 125 Hz 감쇠 시간이 길면 추가로 감쇠한다.
 
@@ -55,11 +55,12 @@
 
 ### 저역 ILD 보정
 
+- **기본 꺼짐:** `low_ild=false`(기본)이면 보정하지 않고 원본 `150~400 Hz` ILD를 보존한다(`eligible=false`, `reason: 비활성`). CLI `--low-ild`, 설정 JSON, GUI 세부 설정에서 켠다. 아래 내용은 `low_ild=true`일 때 적용한다.
 - **목표:** Duda & Martens(1998) 강체 구(반지름 `8.75 cm`) 전달함수의 `150~400 Hz` 대역 에너지 비를 음원 쪽 ILD로 쓴다. 거리 `r`은 [등가 공간 추정](#등가-공간-추정)의 음원 거리(전이를 풀지 않은 닫힌 식)다. 왼쪽 음원(`az < 0`)은 `+`, 오른쪽은 `-`(L/R dB)다.
 - **제외:** 센터 역할 채널과 `|cos(el)·sin(|az|)| < 0.05`(정중면)인 채널.
 - **방법:** 두 귀 에너지 합을 유지하는 귀별 이득을 영위상 FIR로 적용해 ITD를 보존한다. 직접음 창(`t0+10~12 ms`에서 닫음)에서 다시 재며 맞춘다.
 - **상한:** 귀별 이득은 `±1 dB`. 넘으면 목표를 현재 값 쪽으로 당기고(`lam *= 0.98/gmax`), 잔차가 `0.05 dB` 이상이면 절반으로 줄여 최대 4회 시도한다. 모두 실패하면 보정하지 않는다(`reason: 미수렴`).
-- **기록(`CoreResult.low_ild_info`):** `applied`, `eligible`, `ild_before_db`, `ild_after_db`, `target_db`, `target_distance_m`, `alpha`(목표까지 간 비율), `gain_l_db`, `gain_r_db`, `clamped`, `converged`, 실패 시 `reason`.
+- **기록(`CoreResult.low_ild_info`):** `applied`, `eligible`, `ild_before_db`, `ild_after_db`, `target_db`, `target_distance_m`, `alpha`(목표까지 간 비율), `gain_l_db`, `gain_r_db`, `clamped`, `converged`, 미수렴 또는 비활성 시 `reason`.
 
 ## 초기반사 (`t0+22~71.5 ms`)
 
@@ -149,19 +150,21 @@ r      = d_c * r/d_c
 
 GUI의 `/api/design-room`이 쓴다. 입력은 `W, D, H`, 거리 `r`, 잔향 `T`이며 `r`은 바닥 대각선 이하여야 한다. `0.80`, `1.10`, `5.9`는 **경험적 보정 상수**(실측 물리 상수가 아님)로, 기본 공간(19×19×7.6 m, 3.8 m, 1.0 s)에서 기본 설정을 약 0.1~0.2 dB 안으로 재현하도록 골랐다. `clamp`는 범위 제한이며 ms 값은 0.5 ms 단위로 반올림한다.
 
+자동 설계의 상한은 `itdg` 28 ms, `end` 80 ms(C80 경계)다. 수동 설정 범위(`itdg_ms` 10~35 ms, `early_end_ms` 30~90 ms)는 그대로다. `build`는 기본값의 램프 길이(50 - 22 = 28 ms)를 상한으로 둔 심리음향적 상승 완충 구간이며, `t^2` 반사 밀도 법칙이 아니다. `f_e`는 지수 감쇠 분배와 밀도비 상한(`K = 5.9`) 중 작은 값으로, 대형 홀의 과다한 초기 반사와 건조한 방의 급격한 밀도 단차를 함께 막는다.
+
 ```text
 V = W*D*H,  S = 2(WD + WH + DH)
 d_c   = 0.057 * sqrt(2.5 * V / T),   E_rev = (r / d_c)^2
-itdg  = clamp(0.80 * min(hypot(r, 2*max(H-1.2, 0.3)) - r, hypot(r, min(W, D)) - r) / 343 * 1000, 10, 35)
-end   = clamp(1.10 * (20*V/S + 12), max(30, itdg+20), min(90, itdg+55))
+itdg  = clamp(0.80 * min(hypot(r, 2*max(H-1.2, 0.3)) - r, hypot(r, min(W, D)) - r) / 343 * 1000, 10, 28)
+end   = clamp(1.10 * (20*V/S + 12), max(30, itdg+20), min(80, itdg+55))
 w     = end - itdg
-build = clamp(itdg + 0.74*w, itdg+10, end-10)
+build = min(end - 10, itdg + 28)                                                 # end >= itdg+20이므로 build >= itdg+10
 plat  = clamp(end + 20 + 0.55*max(end-25, 0), end+20, 350)
 air   = clamp(-(alpha(12.7 kHz) - alpha(4 kHz)) * 343*(itdg+end)/2000, -6, 0)    # air_start_hz = 4000
 tau_e = w - 0.5*(build - itdg)                                                   # ms
 peak  = clamp(5.8 - 10 log10(tau_e), -12, -6)
 tau_l = (plat - end)/1000 + T / (6 ln10)                                         # s
-f_e   = 5.9*(tau_e/1000) / (5.9*(tau_e/1000) + tau_l)
+f_e   = min(1 - exp(-6 ln10 * (end/1000) / T), 5.9*(tau_e/1000) / (5.9*(tau_e/1000) + tau_l))
 early_db = 10 log10(E_rev * f_e),   late_db = 10 log10(E_rev * (1 - f_e))
 ```
 
@@ -195,8 +198,10 @@ E(t0+b~)       = D * 10^(late_db/10)
 | `air_start_hz` | 4000.0 | 초기반사 공기 흡수 시작 (2000 ~ 12000) |
 | `air_max_db` | -3.0 | 16 kHz에서의 최대 감쇠 (-6 ~ 0, 0이면 없음) |
 | `early_peak_rel_db` | -8.0 | `early_db` 대비 초기 정점 한계 (-12 ~ -6, 이전 기본값이 아닐 때) |
-
+| `low_ild` | false | `150~400 Hz` 직접음 저역 ILD 보정 (불리언) |
 | `room_width_m`, `room_depth_m`, `room_height_m` | 0.0 | 명시 공간 치수. 셋 다 0이면 추정 |
+
+`low_ild`가 없는 기존 설정 JSON은 기본값 `false`로 읽는다.
 
 그 밖의 범위: `early_db` -18 ~ +6, `late_db` -20 ~ +6, `plateau_ms` 50 ~ 350, `decay_t` 0.25 ~ 2.5. `plateau_ms`는 `early_end_ms + 20` 이상이어야 한다.
 
@@ -261,7 +266,7 @@ DRR, C50, C80 등 표준 지표의 창은 고정이다. 빌드업이 있으면 `
 - **WL/WR 총 ILD:** 기준 결과에서 쌍 평균이 원본보다 `+0.635 dB`로 ±0.6 dB를 넘는다. 직접음 ILD 순서(BL → WL → SL)를 지키는 상한 때문이며, 이 도구는 상한에 걸린 쌍을 `advisory`로 분류한다.
 - **후기 ILD 시간 변동:** 기준 결과에서 50 ms 창 ILD의 시간 표준편차가 투영 전 원시 합성의 약 70%(채널별 64~76%)였다.
 - 직접음 창에 강한 초저역(예: `60 Hz` 방 모드)이 있으면 `150~400 Hz`로 새는 에너지를 필터로 바꿀 수 없어 저역 ILD 보정이 미수렴(무보정)할 수 있다.
-- 기준 9.1.4 입력의 현재 기본값은 실청 확인됨(2026-12-26). 그 외 커스텀 설정·다른 실측 BRIR·`synthetic` 폴백은 실청 미확인.
+- 기준 9.1.4 입력에서 현재 기본값에 저역 ILD 보정을 켠 설정(`low_ild=true`)은 실청 확인됨(2026-12-26). 현재 기본값(`low_ild=false`)은 자동 검증만 통과했으며 실청 미확인. 그 외 커스텀 설정·다른 실측 BRIR·`synthetic` 폴백도 실청 미확인.
 - `synthetic` 폴백은 원본 반사를 옮기는 방식과 다르다. 반사 패턴이 측정한 방을 반영하지 않는다.
 - 2.055 s를 넘는 입력은 꼬리를 자른다. 20~120 Hz의 버린 에너지가 -30 dB를 넘으면 `advisories`에 기록한다.
 - 시드 평가용 저역 비율(`LOW_REPR = 1.7`)은 입력 추정 중앙값이 1.2~2.7을 벗어날 때만 추정값으로 바꾼다. 기준 입력에서는 1.7 고정이다.

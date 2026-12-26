@@ -586,9 +586,27 @@
     windowRow = element("div", { className: "ctl" }, element("span", { textContent: "초기 지연" }),
       element("span", { className: "faint window" }), element("span", { className: "fixed" }));
     $("sliders-time").append(windowRow);
+    lowIldToggle = element("input", { type: "checkbox", id: "toggle-low-ild" });
+    lowIldToggle.addEventListener("change", () => setConfig("low_ild", lowIldToggle.checked));
+    lowIldRow = element("div", { className: "ctl" }, element("label", {}, lowIldToggle, "저역 ILD"),
+      element("span", { className: "faint window" }), element("span", { className: "fixed" }));
+    lowIldRow.dataset.tip = "150~400 Hz 직접음 ILD를 음원 거리의 강체 구 모델로 보정 (끄면 원본 ILD 보존)";
+    $("sliders-air").append(lowIldRow);
   }
 
   let windowRow = null;
+  let lowIldRow = null;
+  let lowIldToggle = null;
+
+  /** 저역 ILD 토글 행과 세부 설정 제목을 현재 설정에 맞춘다 */
+  function syncLowIld() {
+    const on = Boolean(app.config.low_ild);
+    const [, status, value] = lowIldRow.children;
+    lowIldToggle.checked = on;
+    status.textContent = on ? "강체 구 모델 보정" : "원본 유지";
+    value.textContent = on ? "켬" : "끔";
+    $("advanced-summary").textContent = on ? "초기 창 · 공기 흡수 · 저역 ILD · 보정 켬" : "초기 창 · 공기 흡수 · 저역 ILD";
+  }
 
   /** 슬라이더 설명과 초기 창 요약 행을 현재 설정에 맞춘다 */
   function syncWindowText() {
@@ -629,6 +647,7 @@
       }
     }
     syncWindowText();
+    syncLowIld();
     $("reset-shape").disabled = isDefaultSound();
     $("reset-all").disabled = Object.keys(defaults).every((key) => app.config[key] === defaults[key]);
     const preset = Object.keys(presets).find((name) => presets[name] === app.config.seed_pool);
