@@ -232,6 +232,11 @@ GATE_FADE_MS = 1.5
 EARLY_FLATTENS = [0.30, 0.55, 0.75, 0.90, 1.00]
 PHANTOM_E20_50_RANGE, PHANTOM_E20_50_MID = (-2.8, -2.4), -2.6
 PEAK_20_50 = -13.5
+EARLY_AP_EXPAND_MAX = 48  # 올패스 시드 지연 확장의 상한
+
+
+def _ap_seed_limit(pool_size: int) -> int:
+    return max(pool_size, min(4 * pool_size, EARLY_AP_EXPAND_MAX))
 T0_REF = 1150
 E1_ITERS, E1_RIPPLE_GOAL, E1_MIN_GAIN = 6, 3.0, 0.03
 E1_BAND, E1_MAX_DB = (200.0, 4000.0), 4.0
@@ -2988,20 +2993,26 @@ class Renderer:
         old_ap, old = self.ap_seed[c], self.res[c]
         best_r, best_ap, found = old, old_ap, False
         best_key = None
-        for ap in range(self.cfg.early_ap_seed_pool):
-            if ap == old_ap:
-                continue
-            r = self.one(c, si0, seed, ap_seed=ap)
-            if not ok(r["info"]):
-                cands = [r] + [self.one(c, si, seed, ap_seed=ap) for si in range(len(EARLY_FLATTENS)) if si != si0]
-                r = min(cands, key=lambda v: (not ok(v["info"]), rank(v["info"], self.peak)))
-            if ok(r["info"]) and not e1_unbalanced(r["info"]["e1"]) and passes(r):
-                best_r, best_ap, found = r, ap, True
+        pool_size = self.cfg.early_ap_seed_pool
+        for start, stop in ((0, pool_size), (pool_size, _ap_seed_limit(pool_size))):
+            # 지연 확장은 ILD/IC나 최종 점검이 미달일 때만 한다(정점 미달만으로는 하지 않는다)
+            if start and (found or not (e1_unbalanced(best_r["info"]["e1"]) or not passes(best_r))):
                 break
-            best_key = key(best_r) if best_key is None else best_key
-            now = key(r)
-            if now < best_key:
-                best_r, best_ap, best_key = r, ap, now
+            for ap in range(start, stop):
+                if ap == old_ap:
+                    continue
+                r = self.one(c, si0, seed, ap_seed=ap)
+                if not ok(r["info"]):
+                    cands = [r] + [self.one(c, si, seed, ap_seed=ap)
+                                   for si in range(len(EARLY_FLATTENS)) if si != si0]
+                    r = min(cands, key=lambda v: (not ok(v["info"]), rank(v["info"], self.peak)))
+                if ok(r["info"]) and not e1_unbalanced(r["info"]["e1"]) and passes(r):
+                    best_r, best_ap, found = r, ap, True
+                    break
+                best_key = key(best_r) if best_key is None else best_key
+                now = key(r)
+                if now < best_key:
+                    best_r, best_ap, best_key = r, ap, now
         return self.materialize(c, best_r), best_ap, found
 
     def fix_e1_seeds(self, label, final=False):
@@ -3024,10 +3035,13 @@ class Renderer:
                 need.append((c, "final_early" if late_bad else "both" if step_bad and e1_bad
                              else "e1" if e1_bad else "step_ok"))
         results = self.pool.map(lambda item: self._search_e1_seed(item[0], final), need)
+        changed_front = []
         for (c, reason), (best, ap, found) in zip(need, results):
             self.log(f"  {label} E1 시드 탐색 {c} → 올패스 {ap}")
             old_ap, old = self.ap_seed[c], self.res[c]
             if best is not old:
+                if c in front:
+                    changed_front.append(c)
                 self.ap_seed[c], self.res[c] = ap, best
                 self.step[c] = best["info"]["early_step"]
                 self.stuck.discard(c)
@@ -3038,9 +3052,28 @@ class Renderer:
                 "iters_before": old["info"]["e1"]["iters"], "iters_after": best["info"]["e1"]["iters"],
                 "ild_before": old["info"]["e1"]["ild_max_change_db"],
                 "ild_after": best["info"]["e1"]["ild_max_change_db"], "found_ok": found})
+        if final and changed_front:
+            e = self._phantom_early_db()
+            lo, hi = self.phantom_range
+            self.early_seed_log.append({
+                "label": f"{label} 팬텀 실측", "channels": changed_front,
+                "phantom_e20_50_db": e, "in_range": bool(lo <= e <= hi)})
+
+    def _phantom_early_db(self):
+        """렌더된 FL+FR의 팬텀 초기 에너지(직접음 대비 dB)."""
+        t0 = min(self.syn.t0s["FL"], self.syn.t0s["FR"])
+        win = self.cfg.window
+        fl, fr = (self.materialize(c, self.res[c])["y"] for c in ("FL", "FR"))
+        both = (fl + fr)[:t0 + ms(win.b) + ms(80)]
+        m = bp(both, "mid")
+        return db(energy(m, t0 + ms(win.a), t0 + ms(win.b)) / energy(m, 0, t0 + ms(5)))
 
     def select_fl_fr_early_seeds(self, flatten_idx_fl=0, flatten_idx_fr=0, label="초기"):
-        """FL/FR 올패스 시드 12x12 조합을 팬텀 20~50ms, 정점, 리미터로 고른다."""
+        """FL/FR 올패스 시드 조합을 팬텀 20~50ms, 정점, 리미터로 고른다.
+
+        early_ap_seed_pool x early_ap_seed_pool 조합을 먼저 평가하고, 범위 안에 E1 균형 조합(e1_unbalanced가
+        아닌 조합)이 없으면 최대 _ap_seed_limit(pool_size)까지 pool_size씩 지연 확장한다.
+        """
         syn, trans = self.syn, self.trans
         win = self.syn.cfg.window
         prefer_short = not self.cfg.uses_legacy_early  # 커스텀 창은 E1 보정이 남는 조합도 미룬다
@@ -3069,34 +3102,64 @@ class Renderer:
             return (bp(e_c, "mid")[wa:wb], pk, red, e1["info"]["iters"], e1["info"]["ild_max_change_db"],
                     e1_unbalanced(e1["info"]))
 
-        tasks = [(c, s) for c in ("FL", "FR") for s in range(pool_size)]
         mids, pk, red, iters, ild, bad = ({"FL": [], "FR": []} for _ in range(6))
-        for (c, s), values in zip(tasks, self.pool.map(measure, tasks)):
-            self.log(f"  {label} {c} 올패스 시드 {s}")
-            for store, v in zip((mids, pk, red, iters, ild, bad), values):
-                store[c].append(v)
+
+        def evaluate(seeds):
+            tasks = [(c, s) for c in ("FL", "FR") for s in seeds]
+            for (c, s), values in zip(tasks, self.pool.map(measure, tasks)):
+                self.log(f"  {label} {c} 올패스 시드 {s}")
+                for store, v in zip((mids, pk, red, iters, ild, bad), values):
+                    store[c].append(v)
+
+        evaluate(range(pool_size))
 
         t0 = min(syn.t0s["FL"], syn.t0s["FR"])
         d_ph = energy(bp((syn.dry["FL"] + syn.dry["FR"])[:t0 + ms(60)], "mid"), 0, t0 + ms(5))
         lo, hi = self.phantom_range
-        combos = []
-        for sl in range(pool_size):
-            for sr in range(pool_size):
-                a, b = mids["FL"][sl], mids["FR"][sr]
-                n = min(len(a), len(b))
-                e = db(float(np.sum((a[:n] + b[:n]) ** 2) / 2) / d_ph)
-                key = (max(pk["FL"][sl] - self.peak, 0) + max(pk["FR"][sr] - self.peak, 0),
-                       max(red["FL"][sl] - 1.5, 0) + max(red["FR"][sr] - 1.5, 0),
-                       max(pk["FL"][sl], pk["FR"][sr]), abs(e - self.phantom_mid), sl, sr)
-                if prefer_short:
-                    key = (int(max(iters["FL"][sl], iters["FR"][sr]) > 0), *key)
-                key = (int(bad["FL"][sl] or bad["FR"][sr]), *key)  # E1이 귀 균형을 해치는 조합은 맨 뒤
-                combos.append((key, e))
-        inside = [v for v in combos if lo <= v[1] <= hi]
-        if inside:
-            key, e = min(inside, key=lambda v: v[0])
+
+        def combo(sl, sr):
+            a, b = mids["FL"][sl], mids["FR"][sr]
+            n = min(len(a), len(b))
+            e = db(float(np.sum((a[:n] + b[:n]) ** 2) / 2) / d_ph)
+            key = (max(pk["FL"][sl] - self.peak, 0) + max(pk["FR"][sr] - self.peak, 0),
+                   max(red["FL"][sl] - 1.5, 0) + max(red["FR"][sr] - 1.5, 0),
+                   max(pk["FL"][sl], pk["FR"][sr]), abs(e - self.phantom_mid), sl, sr)
+            if prefer_short:
+                key = (int(max(iters["FL"][sl], iters["FR"][sr]) > 0), *key)
+            key = (int(bad["FL"][sl] or bad["FR"][sr]), *key)  # E1이 귀 균형을 해치는 조합은 맨 뒤
+            return key, e
+
+        def balanced(v):
+            sl, sr = v[0][-2], v[0][-1]
+            return not (bad["FL"][sl] or bad["FR"][sr])
+
+        def within_limits(v):
+            sl, sr = v[0][-2], v[0][-1]
+            return (pk["FL"][sl] <= self.peak and pk["FR"][sr] <= self.peak
+                    and red["FL"][sl] <= 1.5 and red["FR"][sr] <= 1.5)
+
+        combos = [combo(sl, sr) for sl in range(pool_size) for sr in range(pool_size)]
+        combos_r1 = list(combos)
+        inside_r1 = [v for v in combos_r1 if lo <= v[1] <= hi]
+        inside = list(inside_r1)
+        cur, limit = pool_size, _ap_seed_limit(pool_size)
+        if not any(balanced(v) for v in inside):
+            while cur < limit:
+                nxt = min(cur + pool_size, limit)
+                evaluate(range(cur, nxt))
+                new = [combo(sl, sr) for sl in range(nxt) for sr in range(nxt) if sl >= cur or sr >= cur]
+                combos += new
+                inside += [v for v in new if lo <= v[1] <= hi]
+                cur = nxt
+                if any(balanced(v) and within_limits(v) for v in inside):
+                    break
+        clean_inside = [v for v in inside if balanced(v)]
+        if clean_inside:
+            key, e = min(clean_inside, key=lambda v: v[0])
+        elif inside_r1:  # 확장해도 없으면 1라운드 조합에서만 골라 확장 전보다 나빠지지 않게 한다
+            key, e = min(inside_r1, key=lambda v: v[0])
         else:
-            key, e = min(combos, key=lambda v: (min(abs(v[1] - lo), abs(v[1] - hi)), v[0]))
+            key, e = min(combos_r1, key=lambda v: (min(abs(v[1] - lo), abs(v[1] - hi)), v[0]))
         sl, sr = key[-2], key[-1]
         self.ap_seed["FL"], self.ap_seed["FR"] = sl, sr
         self.stuck -= {"FL", "FR"}  # 시드가 바뀌면 flatten 단계를 다시 모두 시험한다
@@ -3104,7 +3167,8 @@ class Renderer:
             "label": label, "flatten_idx": [flatten_idx_fl, flatten_idx_fr], "selected_seeds": [sl, sr],
             "phantom_e20_50_db": e, "in_range": bool(lo <= e <= hi), "pk_db": [pk["FL"][sl], pk["FR"][sr]],
             "lim_red_db": [red["FL"][sl], red["FR"][sr]],
-            "range_min_max_db": [min(v[1] for v in combos), max(v[1] for v in combos)]})
+            "range_min_max_db": [min(v[1] for v in combos), max(v[1] for v in combos)],
+            "pool_evaluated": cur})
         self.early_seed_log[-1].update(e1_iters=[iters["FL"][sl], iters["FR"][sr]],
                                            e1_ild_db=[ild["FL"][sl], ild["FR"][sr]])
         self.log(f"  {label} FL/FR 올패스 시드 {sl}/{sr}, 팬텀 20~50ms {e:.2f} dB")
@@ -3244,12 +3308,7 @@ class Renderer:
         self.fix_e1_seeds("EQ후")
 
         if joint:
-            t0 = min(syn.t0s["FL"], syn.t0s["FR"])
-            win = self.cfg.window
-            fl, fr = (self.materialize(c, self.res[c])["y"] for c in ("FL", "FR"))
-            both = (fl + fr)[:t0 + ms(win.b) + ms(80)]
-            m = bp(both, "mid")
-            e20_50 = db(energy(m, t0 + ms(win.a), t0 + ms(win.b)) / energy(m, 0, t0 + ms(5)))
+            e20_50 = self._phantom_early_db()
             lo, hi = self.phantom_range
             reselect = not lo <= e20_50 <= hi
             reselect = reselect or any(e1_unbalanced(self.res[c]["info"]["e1"]) for c in ("FL", "FR"))

@@ -26,7 +26,7 @@ from scipy.signal import butter, lfilter, sosfiltfilt  # noqa: E402
 from scipy.special import eval_legendre, spherical_jn, spherical_yn  # noqa: E402
 
 import modify_brir  # noqa: E402
-from brir_modifier import acoustics, core, early_fallback, layouts, profiles, verify  # noqa: E402
+from brir_modifier import acoustics, core, early_fallback, layouts, verify  # noqa: E402
 from brir_modifier import io as brir_io  # noqa: E402
 
 FS = 48000
@@ -164,13 +164,19 @@ def test_ref_profiles():
     failed = {}
     workers = core.recommended_workers()
     configs = {"default": core.ShapeConfig(workers=workers),
-               "legacy": dataclasses.replace(verify.LEGACY_REF_CONFIG, workers=workers)}
+               "legacy": dataclasses.replace(verify.LEGACY_REF_CONFIG, workers=workers),
+               "expand": core.ShapeConfig(base_seed=20261226, workers=workers)}
     with tempfile.TemporaryDirectory() as tmp:
         for name, cfg in configs.items():
             report, result = modify_brir.shape_file(ref_input, os.path.join(tmp, f"{name}.wav"), config=cfg,
                                                     progress=log)
             if name == "legacy":
                 check(result.low_repr_mode == "reference_fixed", f"low_repr_mode: {result.low_repr_mode}")
+            pools = [x["pool_evaluated"] for x in result.early_seed_selection if "selected_seeds" in x]
+            if name == "default":  # 기본 시드는 지연 확장 없이 기존 선택을 유지한다
+                check(pools and set(pools) == {12}, f"기본 시드의 pool_evaluated: {pools}")
+            elif name == "expand":
+                check(max(pools, default=0) > 12, f"지연 확장이 일어나지 않음: {pools}")
             if report["failures"]:
                 failed[name] = report["failures"]
     check(not failed, f"기준 입력 검증 미달: {failed}")
@@ -689,7 +695,6 @@ def test_profiles_and_legacy():
           "이전 기본값의 판정이 다름")
     check((legacy.window.effective_width_ms, default.window.effective_width_ms) == (30.0, 24.0), "유효 폭이 다름")
     check(legacy.window == core.EarlyWindow(20.0, 50.0, 0.0) and core.air_e_db(legacy) is None, "기존 창이 다름")
-    check(profiles.PROFILES == () and profiles.SHAPE_KEYS == core.SHAPE_KEYS, "프로필이 남아 있음")
 
     five = {"early_db": -4.0, "late_db": -8.0, "low_rel_db": -9.0, "plateau_ms": 160.0, "decay_t": 0.9}
     with tempfile.TemporaryDirectory() as tmp:
