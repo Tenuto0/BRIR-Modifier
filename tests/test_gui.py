@@ -27,7 +27,8 @@ import numpy as np  # noqa: E402
 
 from gui import jobs as gui_jobs  # noqa: E402
 from gui.server import create_server  # noqa: E402
-from brir_modifier import core, layouts  # noqa: E402
+from gui.update import RELEASES_URL, UpdateChecker, parse_version  # noqa: E402
+from brir_modifier import __version__, core, layouts  # noqa: E402
 from test_universal import LAYOUT_51, check, make_brir, write_wav  # noqa: E402
 
 QUICK = {"seed_pool": 4, "early_ap_seed_pool": 3, "early_control_count": 20, "workers": 1}
@@ -111,6 +112,13 @@ class Client:
 @contextlib.contextmanager
 def running_server():
     server = create_server(0, no_browser=True)
+    network_calls = []
+
+    def offline():
+        network_calls.append(1)
+        raise OSError("테스트는 외부 네트워크를 쓰지 않습니다")
+
+    server.updater._fetcher = offline
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()
     try:
@@ -118,6 +126,7 @@ def running_server():
     finally:
         server.close()
         thread.join(10)
+    check(not network_calls, f"업데이트 조회가 {len(network_calls)}번 호출됨")
 
 
 @contextlib.contextmanager
@@ -596,7 +605,95 @@ def test_inspect_key_window():
         check(reply["code"] == "stale_inspect" and not leftovers(out), f"창 변경 후 실행됨: {reply}")
 
 
-TESTS = [test_security_and_mime, test_config_defaults_and_preservation, test_preview_matches_core,
+def test_update_check():
+    def release(tag, **extra):
+        return dict(extra, tag_name=tag)
+
+    def checked(current, items):
+        return UpdateChecker(current, lambda: items).check()
+
+    check(parse_version(__version__), f"현재 버전을 해석할 수 없음: {__version__}")
+    ordered = ["0.1.0-beta.2", "0.1.0-beta.10", "0.1.0-rc.1", "0.1.0", "0.1.1"]
+    keys = [parse_version(v).key for v in ordered]
+    check(all(a < b for a, b in zip(keys, keys[1:])), f"SemVer 순서가 다름: {keys}")
+    check(parse_version("v0.1.0+build1") == parse_version("0.1.0"), "v 접두사나 빌드 메타데이터 처리가 다름")
+    for bad in ("v0.1.0-beta.\uff12", "\uff10.1.0", None, 123, "", "0.1", "v0.1.0 beta", "release-1.0.0"):
+        check(parse_version(bad) is None, f"잘못된 버전을 받아들임: {bad!r}")
+
+    got = checked("0.1.0", [release("v0.1.2"), release("v0.3.0"), release("v9.0.0", draft=True),
+                            {"tag_name": None}, "x", release("v0.2.0")])
+    check((got["status"], got["latest_version"]) == ("available", "0.3.0"), f"최댓값 선택이 다름: {got}")
+
+    mixed = [release("v0.2.0-beta.1", prerelease=True), release("v0.1.1")]
+    got = checked("0.1.0", mixed)
+    check((got["status"], got["latest_version"]) == ("available", "0.1.1"), f"정식 버전: {got}")
+    got = checked("0.1.0-beta.2", mixed)
+    check((got["status"], got["latest_version"]) == ("available", "0.2.0-beta.1"), f"베타 버전: {got}")
+    got = checked("0.1.0-beta.2", [release("v0.1.0")])
+    check((got["status"], got["latest_version"]) == ("available", "0.1.0"), f"베타에서 정식 감지: {got}")
+    got = checked("0.1.0", [])
+    check((got["status"], got["latest_version"], got["release_url"]) == ("up_to_date", None, RELEASES_URL),
+          f"빈 목록: {got}")
+
+    for url in ("https://evil.example/phish", "https://github.com/Tenuto0/BRIR-Modifier/../../evil"):
+        got = checked("0.1.0", [release("v0.2.0", html_url=url)])
+        check(got["release_url"] == f"{RELEASES_URL}/tag/v0.2.0", f"html_url을 사용함: {got['release_url']}")
+
+    def raising(exc):
+        def fetcher():
+            raise exc
+        return fetcher
+
+    for fetcher in (raising(http.client.IncompleteRead(b"")), raising(OSError("offline")),
+                    lambda: {"message": "rate limit"}):
+        got = UpdateChecker("0.1.0", fetcher).check()
+        check(got["status"] == "error" and got["error"] and got["release_url"] == RELEASES_URL, f"오류 응답: {got}")
+
+    calls, entered, proceed, results = [], threading.Event(), threading.Event(), []
+
+    def slow():
+        calls.append(1)
+        entered.set()
+        proceed.wait(10)
+        return [release("v0.2.0")]
+
+    checker = UpdateChecker("0.1.0", slow)
+    threads = [threading.Thread(target=lambda f=force: results.append(checker.check(force=f)), daemon=True)
+               for force in (False, True)]
+    threads[0].start()
+    check(entered.wait(10), "첫 조회가 시작되지 않음")
+    threads[1].start()
+    time.sleep(0.2)
+    proceed.set()
+    for thread in threads:
+        thread.join(10)
+    check(len(calls) == 1 and len(results) == 2 and results[0] == results[1], f"중복 조회: {len(calls)}, {results}")
+
+    for force in (False, True):
+        attempts = []
+
+        def flaky():
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise OSError("offline")
+            return []
+
+        checker = UpdateChecker("0.1.0", flaky)
+        check(checker.check()["status"] == "error", "첫 조회가 실패하지 않음")
+        check(checker.check(force=force)["status"] == "up_to_date" and len(attempts) == 2,
+              f"오류 직후 재시도가 막힘 (force={force})")
+
+    with running_server() as (server, client):
+        status = client.raw("POST", "/api/update", b"{}", {"X-BRIR-Token": None})[0]
+        check(status == 403, f"인증 없는 요청: {status}")
+        reply = client.post("/api/update", {"force": "yes"}, expect=400)
+        check(reply["field"] == "force", f"force 타입 오류: {reply}")
+        server.updater._fetcher = lambda: [release("v999.0.0")]
+        reply = client.post("/api/update", {"force": False})
+        check((reply["status"], reply["latest_version"]) == ("available", "999.0.0"), f"정상 요청: {reply}")
+
+
+TESTS = [test_update_check, test_security_and_mime, test_config_defaults_and_preservation, test_preview_matches_core,
          test_profiles, test_inspect_key_window,
          test_exit_codes_and_corrupt_report, test_exclusive_copy_no_overwrite, test_cancel_workers2_cleanup,
          test_gui_cli_sha256_match, test_layout_candidates_and_renamed_30ch]

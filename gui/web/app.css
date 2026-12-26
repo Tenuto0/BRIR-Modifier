@@ -81,7 +81,11 @@ strong { font-weight: 600; color: var(--ink); }
 .node.is-warn small { color: var(--warn); }
 .node.is-err small { color: var(--error); }
 .rail-foot { display: flex; align-items: center; justify-content: space-between; margin-top: auto; padding-top: 12px; }
-.rail-foot .btn { padding: 0 10px; }
+.rail-foot .btn { position: relative; padding: 0 10px; }
+.rail-foot .btn.has-update::after {
+  content: ""; position: absolute; top: 6px; right: 2px; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--accent);
+}
 .rail-foot .btn.is-active { background: var(--row-active); color: var(--ink); }
 .rail-foot .faint { padding-right: 10px; }
 
@@ -89,7 +93,7 @@ strong { font-weight: 600; color: var(--ink); }
 .btn {
   display: inline-flex; flex: none; align-items: center; justify-content: center; height: 32px; padding: 0 13px;
   border: 1px solid var(--line); border-radius: 6px; background: var(--raised); box-shadow: var(--lit);
-  color: var(--ink-soft); white-space: nowrap;
+  color: var(--ink-soft); white-space: nowrap; text-decoration: none;
 }
 .btn:hover { background: var(--raised-hover); border-color: var(--line-hover); color: var(--ink); }
 .btn.quiet { border-color: transparent; background: none; box-shadow: none; color: var(--dim); }
@@ -204,11 +208,12 @@ h2 { margin: 24px 0 6px; font-size: 14px; font-weight: 600; color: var(--ink); }
   padding: 6px 36px; border-bottom: 1px solid var(--hairline); background: var(--error-ground); color: var(--error);
 }
 .notice .btn { color: inherit; }
+.notice.info { background: var(--accent-soft); border-bottom-color: var(--accent-line); color: var(--ink); }
 .alert { margin-top: 14px; padding: 10px 14px; border-radius: 6px; background: var(--warn-ground); color: var(--warn); }
 .alert strong { color: inherit; }
 .alert .bar { margin-top: 8px; }
 .check { display: inline-flex; align-items: center; gap: 8px; margin-top: 8px; color: var(--ink); cursor: pointer; }
-.check input { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); }
+.check input, .set > input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); }
 
 .summary { margin: 18px 0 8px; color: var(--dim); }
 .speakers { width: 100%; border-collapse: collapse; table-layout: fixed; }

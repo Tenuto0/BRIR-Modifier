@@ -58,7 +58,7 @@ python scripts/modify_brir.py <입력> --inspect
 - `track_swap_violations`가 있으면 트랙 매핑이 맞는지. 맞다고 확인된 경우에만 `--ignore-polarity-check`.
 - `synthetic`이 나오면 그대로 진행할지, `--early-mode shift|ceil`로 강제할지(강제는 모든 채널에 적용).
 - LFE가 `passthrough`(원본 유지) 또는 `scaled_fc_copy`(FC 비례 복사)로 판정된 것이 의도와 맞는지.
-- 공간 프로필: `default`(중형 홀, 생략 시 적용) 또는 `large_hall_5m`(대형 홀 5m, 에코 억제). 요청이 없으면 `default`를 쓴다. `large_hall_5m`은 실청 승인 기준이 아니다.
+- 공간 프로필: `default`(Medium Hall, 생략 시 적용) 또는 `large_hall_5m`(Large Hall). 요청이 없으면 `default`를 쓴다. `large_hall_5m`은 실청 승인 기준이 아니다.
 - 목표 레벨이나 초기반사 창을 바꿀지([tuning-guide.md](references/tuning-guide.md)). `itdg_ms`는 `18~25 ms`(기본 `20`)다.
 
 ## 4. 실행

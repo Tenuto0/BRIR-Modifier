@@ -21,6 +21,7 @@ import numpy as np
 
 from .jobs import ApiError, ConflictError, JobManager, choice, resolve_config
 from .jobs import kill_tree, modify_brir, layouts
+from .update import UpdateChecker
 from brir_modifier import __version__, core, profiles  # jobs가 scripts 경로를 등록한 뒤에 가져온다
 
 GUI_DIR = Path(__file__).resolve().parent
@@ -205,6 +206,7 @@ class BrirServer(ThreadingHTTPServer):
         self.jobs = JobManager()
         self.preview = Preview()
         self.dialogs = Dialogs()
+        self.updater = UpdateChecker(__version__)
         self.lifecycle = Lifecycle(not no_browser, self.jobs, self.stop_event)
 
     def server_bind(self):
@@ -352,6 +354,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, server.jobs.reveal())
         elif path == "/api/dialog":
             self._json(200, server.dialogs.ask(data))
+        elif path == "/api/update":
+            force = data.get("force", False)
+            if not isinstance(force, bool):
+                raise ApiError(400, "invalid_value", "force는 불리언이어야 합니다", "force")
+            self._json(200, server.updater.check(force=force))
         elif path in ("/api/hello", "/api/bye"):
             window_id = str(data.get("window_id", ""))[:64]
             (server.lifecycle.hello if path == "/api/hello" else server.lifecycle.bye)(window_id)

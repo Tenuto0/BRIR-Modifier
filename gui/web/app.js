@@ -59,6 +59,10 @@
     page: "input",
     span: 1000,
     speakersKey: "",
+    updateFound: null,
+    updateChecking: false,
+    updateLatest: false,
+    updateError: "",
   };
 
   const busy = () => app.server.status === "running" || app.server.status === "committing";
@@ -798,10 +802,23 @@
     });
   }
 
+  // ---------------------------------------------------------------- 저장과 테마
+  // 실행할 때마다 포트가 바뀌므로 localStorage 대신 쿠키에 저장한다. 토큰은 넣지 않는다
+  function setCookie(name, value) {
+    document.cookie = `${name}=${value}; Max-Age=31536000; Path=/; SameSite=Strict`;
+  }
+
+  function getCookie(name) {
+    const found = document.cookie.split("; ").find((item) => item.startsWith(`${name}=`));
+    return found ? found.slice(name.length + 1) : null;
+  }
+
   const systemLight = matchMedia("(prefers-color-scheme: light)");
 
   function applyTheme() {
-    const choice = localStorage.getItem("brir-theme") || "dark";
+    // localStorage는 이전 버전에서 저장한 값을 위한 폴백이다
+    const saved = getCookie("brir_theme") || localStorage.getItem("brir-theme");
+    const choice = ["dark", "light", "system"].includes(saved) ? saved : "dark";
     const theme = choice === "system" ? (systemLight.matches ? "light" : "dark") : choice;
     document.documentElement.dataset.theme = theme;
     document.querySelector('meta[name="theme-color"]').content = THEME_COLORS[theme];
@@ -910,6 +927,65 @@
     $("config-save").addEventListener("click", saveConfig);
   }
 
+  // ---------------------------------------------------------------- 업데이트 알림
+  function renderUpdate() {
+    const found = app.updateFound;
+    const parts = [`현재 v${app.boot.version}`];
+    if (found) parts.push(`새 버전 v${found.version}가 있습니다`);
+    else if (app.updateLatest) parts.push("최신 버전입니다");
+    if (app.updateChecking) parts.push("확인 중…");
+    else if (app.updateError) parts.push(app.updateError);
+    $("update-status").textContent = parts.join(" · ");
+    $("update-check").disabled = app.updateChecking;
+
+    $("update-release").hidden = !found;
+    $("update-banner").hidden = !found
+      || getCookie("brir_update_dismissed") === encodeURIComponent(found.version);
+    const settings = document.querySelector('[data-node="settings"]');
+    settings.classList.toggle("has-update", Boolean(found));
+    if (!found) {
+      settings.removeAttribute("aria-label");
+      return;
+    }
+    settings.setAttribute("aria-label", `설정 (새 버전 v${found.version} 있음)`);
+    $("update-text").textContent = `새 버전 v${found.version}가 있습니다`;
+    $("update-release").href = $("update-link").href = found.url;
+  }
+
+  async function checkUpdate(force) {
+    if (app.updateChecking) return;
+    app.updateChecking = true;
+    renderUpdate();
+    try {
+      const res = await api("/api/update", { method: "POST", body: { force } });
+      if (res.status === "error") {
+        app.updateError = res.error;  // 이미 찾은 새 버전은 유지한다
+      } else {
+        app.updateFound = res.status === "available"
+          ? { version: res.latest_version, url: res.release_url } : null;
+        app.updateLatest = res.status === "up_to_date";
+        app.updateError = "";
+      }
+    } catch {
+      app.updateError = "업데이트를 확인할 수 없습니다";
+    } finally {
+      app.updateChecking = false;
+      renderUpdate();
+    }
+  }
+
+  function bindUpdate() {
+    $("update-check").addEventListener("click", () => checkUpdate(true));
+    $("update-auto").checked = getCookie("brir_update_auto") !== "0";
+    $("update-auto").addEventListener("change", () =>
+      setCookie("brir_update_auto", $("update-auto").checked ? "1" : "0"));
+    $("update-close").addEventListener("click", () => {
+      setCookie("brir_update_dismissed", encodeURIComponent(app.updateFound.version));
+      $("update-banner").hidden = true;
+    });
+    renderUpdate();
+  }
+
   // ---------------------------------------------------------------- 창 수명
   function hello() {
     api("/api/hello", { method: "POST", body: { window_id: windowId } }).catch(() => {});
@@ -937,7 +1013,7 @@
     systemLight.addEventListener("change", applyTheme);
     for (const button of document.querySelectorAll("[data-theme-choice]")) {
       button.addEventListener("click", () => {
-        localStorage.setItem("brir-theme", button.dataset.themeChoice);
+        setCookie("brir_theme", button.dataset.themeChoice);
         applyTheme();
       });
     }
@@ -973,7 +1049,9 @@
     new ResizeObserver(drawGraph).observe($("graph"));
     schedulePreview();
     render();
+    bindUpdate();
     poll();
+    if (getCookie("brir_update_auto") !== "0") checkUpdate(false);
   }
 
   start();

@@ -41,6 +41,13 @@
       <span id="notice-text"></span>
       <button type="button" class="btn quiet small" id="notice-close">닫기</button>
     </div>
+    <div id="update-banner" class="notice info" role="status" hidden>
+      <span id="update-text"></span>
+      <div class="bar">
+        <a id="update-link" class="btn small" target="_blank" rel="noopener noreferrer">릴리스 보기</a>
+        <button type="button" class="btn quiet small" id="update-close">닫기</button>
+      </div>
+    </div>
 
     <section class="page" data-page="input" aria-labelledby="h-input">
       <div class="head"><h1 id="h-input">입력</h1></div>
@@ -175,6 +182,18 @@
             <button type="button" data-theme-choice="light" aria-pressed="false">밝게</button>
             <button type="button" data-theme-choice="system" aria-pressed="false">시스템</button>
           </div>
+        </div>
+        <div class="set">
+          <div>업데이트<p id="update-status" class="faint"></p></div>
+          <div class="bar">
+            <a id="update-release" class="btn" target="_blank" rel="noopener noreferrer" hidden>릴리스 보기</a>
+            <button type="button" class="btn" id="update-check">업데이트 확인</button>
+          </div>
+        </div>
+        <div class="set">
+          <div><label for="update-auto">시작 시 자동 업데이트 확인</label>
+            <p class="faint">시작할 때 GitHub에 접속해 새 버전을 확인합니다</p></div>
+          <input type="checkbox" id="update-auto">
         </div>
         <div class="set">
           <div>모든 값 초기화<p class="faint">잔향 값과 계산 설정을 함께 되돌립니다</p></div>
