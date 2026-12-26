@@ -31,6 +31,11 @@ CONFIG_RANGES = {"early_db": (-12.0, -2.0), "late_db": (-15.0, -2.0), "low_rel_d
                  "early_peak_rel_db": (-12.0, -6.0), "freq_decay": (0.0, 1.0)}  # buildup_end_ms는 조건부 범위라 __post_init__에서 검사
 
 
+# ShapeConfig 중 소리를 정하는 필드. 시드와 workers 같은 계산 설정은 넣지 않는다
+SHAPE_KEYS = ("early_db", "late_db", "low_rel_db", "plateau_ms", "decay_t", "itdg_ms", "early_end_ms",
+              "buildup_end_ms", "air_start_hz", "air_max_db", "early_peak_rel_db", "freq_decay")
+
+
 def recommended_workers() -> int:
     """CLI와 GUI가 workers를 지정받지 않았을 때 쓰는 값. ShapeConfig의 기본값(1)과는 별개다."""
     return max(1, min(8, (os.cpu_count() or 1) // 2))
@@ -109,23 +114,23 @@ class EarlyWindow:
 class ShapeConfig:
     """셰이핑 설정."""
 
-    early_db: float = -5.0
-    late_db: float = -6.0
+    early_db: float = -4.5
+    late_db: float = -5.5
     low_rel_db: float = -12.0
-    plateau_ms: float = 200.0
-    decay_t: float = 0.72
-    itdg_ms: float = 20.0
+    plateau_ms: float = 100.0
+    decay_t: float = 1.0
+    itdg_ms: float = 22.0
     base_seed: int = 20261220
     seed_pool: int = 12  # 후기 시드의 상한. 필요할 때만 더 평가한다
     early_ap_seed_pool: int = 12
     early_control_count: int = 200
     workers: int = 1  # 2 이상이면 스레드로 병렬 실행한다. 결과는 같다
-    early_end_ms: float = 50.0
-    buildup_end_ms: float = 0.0
+    early_end_ms: float = 60.0
+    buildup_end_ms: float = 50.0
     air_start_hz: float = 4000.0
-    air_max_db: float = 0.0
-    early_peak_rel_db: float = -8.5
-    freq_decay: float = 1.0  # 공기 흡수 기반 고역 감쇠(0=전대역 동일). 기본 프로필 판정에는 넣지 않는다
+    air_max_db: float = -3.0
+    early_peak_rel_db: float = -8.0
+    freq_decay: float = 1.0  # 공기 흡수 기반 고역 감쇠(0=전대역 동일)
 
     def __post_init__(self):
         for key, (lo, hi) in CONFIG_RANGES.items():
@@ -154,11 +159,18 @@ class ShapeConfig:
                 and self.air_max_db == 0.0)
 
     @property
-    def is_default_profile(self) -> bool:
-        # air_start_hz는 air_max_db가 0이면 쓰이지 않으므로 보지 않는다
+    def is_legacy_default(self) -> bool:
+        """이전 기본값인지. 기존 정점 한계와 검증 하한을 쓴다."""
+        # air_start_hz는 air_max_db가 0이면 쓰이지 않고, freq_decay는 판정에 넣지 않는다
         return (self.early_db == -5.0 and self.late_db == -6.0 and self.low_rel_db == -12.0
                 and self.plateau_ms == 200.0 and self.decay_t == 0.72 and self.uses_legacy_early
                 and self.early_peak_rel_db == -8.5)
+
+    @property
+    def is_default_profile(self) -> bool:
+        """음향 설정이 현재 기본값과 같은지."""
+        default = ShapeConfig()
+        return all(getattr(self, k) == getattr(default, k) for k in SHAPE_KEYS)
 
 
 @dataclass
@@ -2372,7 +2384,7 @@ class Synth:
 
     def choose_low_repr(self, reference_lock):
         """시드 평가용 g_lo / g_l. 입력 추정 중앙값이 [1.2, 2.7] 밖일 때만 추정값을 쓴다."""
-        if reference_lock:  # 기준 입력(정규화 불필요, 9.1.4, 기본 프로필)은 검증된 기본값을 고정한다
+        if reference_lock:  # 기준 입력(정규화 불필요, 9.1.4, 이전 기본값)은 검증된 기본값을 고정한다
             self.low_repr, self.low_repr_mode, self.low_repr_estimate = LOW_REPR, "reference_fixed", None
             return
 
@@ -2572,7 +2584,7 @@ class Renderer:
         self.stuck = set()
         self.tried = {c: set() for c in self.plan.active}
         self.cfg, self.log = syn.cfg, syn.log
-        if self.cfg.is_default_profile:
+        if self.cfg.is_legacy_default:
             self.phantom_range, self.phantom_mid, self.peak = PHANTOM_E20_50_RANGE, PHANTOM_E20_50_MID, PEAK_20_50
         else:
             early = self.cfg.early_db
@@ -3331,7 +3343,7 @@ def run_core(x_48k: np.ndarray, t0s: dict[str, int] | None = None, config: Shape
                 raise ValueError(f"{c}: 알 수 없는 early mode: {mode}")
             modes[c] = mode
 
-    reference_lock = bool(canonical_input and cfg.is_default_profile and tuple(plan.active) == ACTIVE_914
+    reference_lock = bool(canonical_input and cfg.is_legacy_default and tuple(plan.active) == ACTIVE_914
                           and min(t0s.values()) == 1149)
     with Pool(cfg.workers) as pool:
         syn = Synth(x, t0s, cfg, plan, modes, reference_lock, progress, pool)

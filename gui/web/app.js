@@ -8,7 +8,7 @@
     { key: "early_db", group: "level", name: "초기 반사", help: (c) => `${c.itdg_ms}~${c.early_end_ms} ms 반사음의 양`, good: [-7, -3], step: 0.1, digits: 1, unit: "dB" },
     { key: "late_db", group: "level", name: "후기 잔향", help: (c) => `${c.early_end_ms} ms 이후 울림의 양`, good: [-10, -4], step: 0.1, digits: 1, unit: "dB" },
     { key: "low_rel_db", group: "level", name: "저역 잔향", help: "중역 대비 저역 울림", step: 0.1, digits: 1, unit: "dB" },
-    { key: "plateau_ms", group: "time", name: "평탄 구간", help: "잔향이 유지되는 시간", good: [150, 250], step: 1, digits: 0, unit: "ms" },
+    { key: "plateau_ms", group: "time", name: "평탄 구간", help: "잔향이 유지되는 시간", good: [100, 250], step: 1, digits: 0, unit: "ms" },
     { key: "decay_t", group: "time", name: "감쇠 시간", help: "클수록 천천히 사라짐", good: [0.5, 1], step: 0.01, digits: 2, unit: "s" },
     { key: "freq_decay", group: "time", name: "고역 감쇠", help: "공기 흡수 기반 고역 자연 감쇠 (0=평탄, 1=자동)", step: 0.05, digits: 2, unit: "" },
   ];
@@ -73,9 +73,8 @@
   const layoutArg = () => ($("layout").value === CUSTOM ? stripQuotes($("layout-path").value) : $("layout").value);
   const signature = () => JSON.stringify([inputPath(), layoutArg(), $("early-mode").value, app.config.early_db,
     app.config.itdg_ms, app.config.early_end_ms, app.config.buildup_end_ms]);
-  // 프로필이 바꾸는 음향 필드. 부트스트랩 뒤에 채운다
+  // 음향 설정 필드. 부트스트랩 뒤에 채운다
   let SHAPE_KEYS = [];
-  const activeProfile = () => app.boot.profiles.find((p) => SHAPE_KEYS.every((k) => app.config[k] === p.config[k])) || null;
 
   function element(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -140,7 +139,7 @@
     $("rail-input-ms").textContent = onsets.length ? `${Math.min(...onsets).toFixed(1)} ms` : "";
 
     if (app.previewError) setNode("shape", "설정 오류", "err");
-    else setNode("shape", activeProfile()?.name || "사용자 지정", "on");
+    else setNode("shape", SHAPE_KEYS.every((k) => app.config[k] === app.boot.defaults[k]) ? "기본값" : "사용자 지정", "on");
     $("rail-shape-ms").textContent = `${app.config.decay_t.toFixed(2)} s`;
 
     const { status, result: output } = app.server;
@@ -554,27 +553,6 @@
       + (airDb < 0 ? ` (${airHz / 1000} kHz부터, 최대 ${minus(String(airDb))} dB)` : "");
   }
 
-  function renderProfiles() {
-    const box = $("profiles");
-    if (!box.children.length) {
-      box.replaceChildren(...app.boot.profiles.map((profile) => {
-        const spec = (term, text) => element("span", { className: "profile-spec" },
-          element("span", { textContent: term }), element("span", { textContent: text }));
-        const card = element("button", { type: "button", className: "profile" },
-          element("span", { className: "profile-name", textContent: profile.name }),
-          spec("공간", profile.room_size), spec("음원 거리", profile.distance), spec("잔향", profile.reverb_time));
-        card.dataset.tip = profile.note;
-        // workers, seed_pool 같은 계산 설정은 유지한다
-        card.addEventListener("click", () => replaceConfig({ ...app.config, ...profile.config }));
-        return card;
-      }));
-    }
-    const active = activeProfile();
-    [...box.children].forEach((card, index) => {
-      card.setAttribute("aria-pressed", String(app.boot.profiles[index] === active));
-    });
-  }
-
   function syncControls() {
     const { defaults, preset_seed_pool: presets } = app.boot;
     for (const [key, { range, number, slot, ratio, digits }] of Object.entries(controls)) {
@@ -583,7 +561,6 @@
       slot.style.setProperty("--p", ratio(app.config[key]));
     }
     syncWindowText();
-    renderProfiles();
     $("reset-shape").disabled = SHAPE_KEYS.every((key) => app.config[key] === defaults[key]);
     $("reset-all").disabled = Object.keys(defaults).every((key) => app.config[key] === defaults[key]);
     const preset = Object.keys(presets).find((name) => presets[name] === app.config.seed_pool);
@@ -1062,7 +1039,7 @@
     // workers는 소리 설정이 아니다. GUI의 기본값(초기값, 전체 기본값)만 권장 프로세스 수로 둔다
     app.boot.defaults = { ...app.boot.defaults, workers: app.boot.recommended_workers };
     app.config = { ...app.boot.defaults };
-    SHAPE_KEYS = Object.keys(app.boot.profiles[0].config);
+    SHAPE_KEYS = app.boot.shape_keys;
     for (const item of app.boot.layouts) {
       $("layout").append(element("option", { value: item.name, textContent: `${item.name} (${item.n_channels}ch)` }));
     }

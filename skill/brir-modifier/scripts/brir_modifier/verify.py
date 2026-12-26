@@ -24,6 +24,10 @@ K_SOS = np.array([
 
 BASE_THRESHOLDS = {"drr": 1.2, "c50": 5.5, "c80": 6.2, "c80_4k": 5.0, "direct_over_5_50": 4.0,
                    "phantom_drr": -1.5, "phantom_c50": 4.0, "phantom_c80": 4.8}
+# BASE_THRESHOLDS를 정한 이전 기본값
+LEGACY_REF_CONFIG = core.ShapeConfig(
+    early_db=-5.0, late_db=-6.0, low_rel_db=-12.0, plateau_ms=200.0, decay_t=0.72, itdg_ms=20.0,
+    early_end_ms=50.0, buildup_end_ms=0.0, air_start_hz=4000.0, air_max_db=0.0, early_peak_rel_db=-8.5)
 SYNTHETIC_NA = ("early_ap_lti_ild", "early_ap_lti_ic", "early_ic_preserve", "early_ild_preserve")
 CONTROL_CHUNKS = (8, 16, 32, 64, 80)  # 대조군 지연 평가 단위(점진 확대)
 MEASURE_NFFT = 1 << 16  # 초기반사 리플/ILD 판정의 해상도. 셰이핑이 쓰는 FFT 크기와 별개다
@@ -38,11 +42,11 @@ def _theory(trans):
 
 
 def thresholds(cfg, trans):
-    """DRR/C50/C80 하한. 커스텀 프로필은 이론값 차이만큼 기본 하한을 옮긴다."""
+    """DRR/C50/C80 하한. 이전 기본값이 아니면 이론값 차이만큼 하한을 옮긴다."""
     out = dict(BASE_THRESHOLDS)
-    if cfg.is_default_profile:
+    if cfg.is_legacy_default:
         return out
-    ref_cfg = core.ShapeConfig()
+    ref_cfg = LEGACY_REF_CONFIG
     ref = _theory(core.solve_transition(ref_cfg.early_db, ref_cfg.late_db, ref_cfg))
     now = _theory(trans)
     delta = {k: now[k] - ref[k] for k in now}
@@ -159,9 +163,9 @@ def _channel(result, y, c, th):
         "seg_50_plus": abs(m["e_late_db"] - tg["tail_50_plus_db"]) <= 0.2,
         "seg_50_160": abs(m["e_late_160_db"] - trans["e50_160_expected_db"]) <= 0.7,
         "seg_80_250": abs(m["e80_250_db"] - trans["e80_250_expected_db"]) <= 0.7,
-        "seg_500_plus": m["e500_plus_db"] <= (-33.0 if cfg.is_default_profile
+        "seg_500_plus": m["e500_plus_db"] <= (-33.0 if cfg.is_legacy_default
                                               else trans["e500_plus_expected_db"] + 3.0),
-        "direct_over_5_50": m["direct_over_5_50_db" if cfg.is_default_profile else "direct_over_e_early_db"]
+        "direct_over_5_50": m["direct_over_5_50_db" if cfg.is_legacy_default else "direct_over_e_early_db"]
                             >= th["direct_over_5_50"],
         "ch_drr": m["drr_db"] >= th["drr"],
         "ch_c50": m["c50_db"] >= th["c50"],
@@ -354,7 +358,7 @@ def verify(result, progress=None):
     # ---- ETC 500ms
     etc_hp = float(np.median([inner[c]["etc_hp"] for c in active]))
     etc_bb = float(np.median([inner[c]["etc_bb"] for c in active]))
-    (tgt if cfg.is_default_profile else adv)["etc_500ms_median_200hz"] = etc_hp <= -60.0
+    (tgt if cfg.is_legacy_default else adv)["etc_500ms_median_200hz"] = etc_hp <= -60.0
     adv["etc_500ms_median_broadband"] = etc_bb <= -60.0
 
     # ---- 전이(기본 40~65ms)와 빌드업

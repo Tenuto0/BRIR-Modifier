@@ -13,7 +13,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from brir_modifier import __version__, acoustics, core, early_fallback, layouts, profiles, verify  # noqa: E402
+from brir_modifier import __version__, acoustics, core, early_fallback, layouts, verify  # noqa: E402
 from brir_modifier import io as brir_io  # noqa: E402
 
 PRESET_SEED_POOL = {"quality": 12, "fast": 4}
@@ -34,13 +34,12 @@ def load_config(path):
     return loaded
 
 
-def build_config(config_path=None, preset=None, profile=None, *, loaded=None, **overrides):
-    """ShapeConfig 기본값 -> profile -> JSON 설정 -> preset -> 명령행 값 순으로 덮어쓴다.
+def build_config(config_path=None, preset=None, *, loaded=None, **overrides):
+    """ShapeConfig 기본값 -> JSON 설정 -> preset -> 명령행 값 순으로 덮어쓴다.
 
     loaded는 load_config()로 이미 읽은 설정이며, 주면 config_path를 다시 읽지 않는다.
     """
-    values = profiles.get_profile(profile)["config"] if profile else {}
-    values.update(load_config(config_path) if loaded is None else loaded)
+    values = dict(load_config(config_path) if loaded is None else loaded)
     if preset:
         values["seed_pool"] = PRESET_SEED_POOL[preset]
     values.update({k: v for k, v in overrides.items() if v is not None})
@@ -183,7 +182,6 @@ def parse_args(argv=None):
     p.add_argument("--layout", default="auto",
                    help=f"auto, {', '.join(layouts.BUILTIN_LAYOUTS)} 또는 JSON 경로")
     p.add_argument("--config", help="ShapeConfig JSON")
-    p.add_argument("--profile", choices=profiles.profile_ids(), help="공간/음향 프로필 (생략 시 default)")
     for name in ("early-db", "late-db", "low-rel-db", "plateau-ms", "decay-t", "itdg-ms", "early-end-ms",
                  "buildup-end-ms", "air-start-hz", "air-max-db", "early-peak-rel-db", "freq-decay"):
         p.add_argument(f"--{name}", type=float)
@@ -208,10 +206,8 @@ def main(argv=None):
         workers = args.workers
         if workers is None and "workers" not in loaded:
             workers = core.recommended_workers()
-        if args.profile and args.config:
-            print("참고: --config가 --profile 값을 덮어씁니다", file=sys.stderr)
-        cfg = build_config(preset=args.preset, profile=args.profile, loaded=loaded, workers=workers,
-                           **{key: getattr(args, key) for key in profiles.SHAPE_KEYS})
+        cfg = build_config(preset=args.preset, loaded=loaded, workers=workers,
+                           **{key: getattr(args, key) for key in core.SHAPE_KEYS})
         if args.inspect:
             prep = prepare(args.input, args.layout, args.early_mode, cfg)
             print(json.dumps(inspection(prep), ensure_ascii=False, indent=1, allow_nan=False))

@@ -162,16 +162,18 @@ def test_ref_profiles():
     if not ref_input:
         raise SkipTest("BRIR_REF_INPUT 미설정으로 건너뜀")
     failed = {}
+    workers = core.recommended_workers()
+    configs = {"default": core.ShapeConfig(workers=workers),
+               "legacy": dataclasses.replace(verify.LEGACY_REF_CONFIG, workers=workers)}
     with tempfile.TemporaryDirectory() as tmp:
-        for name in profiles.profile_ids():
-            cfg = modify_brir.build_config(profile=name, workers=core.recommended_workers())
+        for name, cfg in configs.items():
             report, result = modify_brir.shape_file(ref_input, os.path.join(tmp, f"{name}.wav"), config=cfg,
                                                     progress=log)
-            if name == "default":
+            if name == "legacy":
                 check(result.low_repr_mode == "reference_fixed", f"low_repr_mode: {result.low_repr_mode}")
             if report["failures"]:
                 failed[name] = report["failures"]
-    check(not failed, f"프로필 검증 미달: {failed}")
+    check(not failed, f"기준 입력 검증 미달: {failed}")
 
 
 def test_short_t0():
@@ -323,8 +325,8 @@ def test_truncated_300ms():
 
 def test_long_60hz_mode():
     prep = prepare_core(make_brir(LAYOUT_51, seconds=1.6, rev_db=-3.0, mode60=0.02), FS, LAYOUT_51)
-    result = run_prepared(prep)
-    check(result.config.is_default_profile, "기본 프로필이 아님")
+    result = run_prepared(prep, verify.LEGACY_REF_CONFIG)
+    check(result.config.is_legacy_default, "이전 기본값이 아님")
     verification = verify.verify(result)
     etc = verification["etc_500ms_median_db"]
     target, advisory = verification["checks"]["target"], verification["checks"]["advisory"]
@@ -674,30 +676,31 @@ def test_window_corners():
                     check(np.isfinite(er).all() and np.any(er[head:tail]), f"{label}: 초기반사가 비었거나 NaN")
                     check(not np.any(er[:head]) and not np.any(er[tail:]), f"{label}: 창 밖에 신호")
 
-    for bad in ({"early_end_ms": 62.0, "itdg_ms": 18.0}, {"buildup_end_ms": 25.0}, {"buildup_end_ms": 45.0},
+    for bad in ({"early_end_ms": 62.0, "itdg_ms": 18.0}, {"buildup_end_ms": 25.0}, {"buildup_end_ms": 55.0},
                 {"plateau_ms": 80.0, "itdg_ms": 25.0, "early_end_ms": 65.0}):
         expect_error(lambda: core.ShapeConfig(**bad), f"{bad}")
 
 
 def test_profiles_and_legacy():
-    default, hall = (modify_brir.build_config(profile=name) for name in ("default", "large_hall_5m"))
-    check(default == core.ShapeConfig() and default.is_default_profile, "default 프로필이 기본 설정과 다름")
-    check(not hall.uses_legacy_early and not hall.is_default_profile, "대형 홀이 기존 경로로 판정됨")
-    check((default.window.effective_width_ms, hall.window.effective_width_ms) == (30.0, 24.0), "유효 폭이 다름")
-    check(tuple(profiles.get_profile("large_hall_5m")["config"]) == profiles.SHAPE_KEYS, "프로필 필드가 다름")
-    expect_error(lambda: modify_brir.build_config(profile="nope"), "없는 프로필")
+    default, legacy = core.ShapeConfig(), verify.LEGACY_REF_CONFIG
+    check(default.is_default_profile and not default.is_legacy_default and not default.uses_legacy_early,
+          "새 기본값의 판정이 다름")
+    check(legacy.is_legacy_default and legacy.uses_legacy_early and not legacy.is_default_profile,
+          "이전 기본값의 판정이 다름")
+    check((legacy.window.effective_width_ms, default.window.effective_width_ms) == (30.0, 24.0), "유효 폭이 다름")
+    check(legacy.window == core.EarlyWindow(20.0, 50.0, 0.0) and core.air_e_db(legacy) is None, "기존 창이 다름")
+    check(profiles.PROFILES == () and profiles.SHAPE_KEYS == core.SHAPE_KEYS, "프로필이 남아 있음")
 
     five = {"early_db": -4.0, "late_db": -8.0, "low_rel_db": -9.0, "plateau_ms": 160.0, "decay_t": 0.9}
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "old.json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(five, fh)
-        old = modify_brir.build_config(path, profile="large_hall_5m")
-        check(old.early_db == -4.0 and old.itdg_ms == 22.0, "프로필 -> JSON 순서가 다름")
         old = modify_brir.build_config(path)
-    check(old == core.ShapeConfig(**five) and old.uses_legacy_early and not old.is_default_profile,
+    check(old == core.ShapeConfig(**five) and not old.is_default_profile and not old.is_legacy_default,
           "기존 5필드 설정의 판정이 다름")
-    check(old.window == core.EarlyWindow(20.0, 50.0, 0.0) and core.air_e_db(old) is None, "기존 창이 다름")
+    check((old.early_db, old.itdg_ms, old.early_end_ms, old.buildup_end_ms) == (-4.0, 22.0, 60.0, 50.0),
+          "5필드가 새 기본값 위에 덮이지 않음")
 
     # 분류 목표 밀도는 유효 폭에 반비례한다
     x = make_brir(LAYOUT_51, rev_db=-3.0)
@@ -709,7 +712,7 @@ def test_profiles_and_legacy():
     check(abs((need[1] - need[0]) - 10 * np.log10(30.0 / 24.0)) < 1e-9, f"유효 폭이 반영되지 않음: {need}")
 
     kernel = direct_hrir(0, 0, FS)
-    for cfg, count in ((default, 505), (hall, 606)):
+    for cfg, count in ((legacy, 505), (default, 606)):
         info = early_fallback.synthetic_early(
             "FL", {"FL": kernel, "FR": kernel}, {}, ["FL", "FR"], {"FL": (-30, 0), "FR": (30, 0)}, 1149, 0,
             0.55, cfg.base_seed, cfg.window)[2]
@@ -719,10 +722,13 @@ def test_profiles_and_legacy():
 def test_large_hall_workers():
     prep = base_51()[0]
 
+    hall = {"early_db": -3.5, "late_db": -5.6, "low_rel_db": -12.0, "plateau_ms": 200.0, "decay_t": 0.72,
+            "itdg_ms": 22.0, "early_end_ms": 60.0, "buildup_end_ms": 50.0, "air_start_hz": 4000.0,
+            "air_max_db": -3.0, "early_peak_rel_db": -8.0, "freq_decay": 1.0}
+
     def run(workers):
         return run_prepared(prep, modify_brir.build_config(
-            preset="fast", profile="large_hall_5m", seed_pool=2, early_ap_seed_pool=3, early_control_count=20,
-            workers=workers))
+            preset="fast", seed_pool=2, early_ap_seed_pool=3, early_control_count=20, workers=workers, **hall))
 
     serial, parallel = run(1), run(2)
     check(serial.late_seeds == parallel.late_seeds and serial.early_ap_seeds == parallel.early_ap_seeds,
@@ -794,13 +800,18 @@ def test_freq_decay_physics():
     check(all(abs(v[2]) <= 5.0 for v in measured.values()), f"협대역 감쇠 시간 오차 5% 초과: {measured}")
 
     t = np.arange(0.0, 1.5, 0.001)
-    for f in (4000 * np.sqrt(2), 8000 * np.sqrt(2)):
-        amp = core._decay_masks(np.array([f]))[:, 0] @ core._band_amplitudes(t, cfg)
-        theory = core.envelope_db_for(t, cfg, acoustics.decay_time_at(f, cfg.decay_t, 1.0))
-        use = theory >= -30.0
-        error = float(np.abs(20 * np.log10(amp[use]) - theory[use]).max())
-        print(f"    크로스오버 {f:.0f} Hz 최대 오차 {error:.2f} dB")
-        check(error <= 2.0, f"{f:.0f} Hz 감쇠 곡선 오차 {error:.2f} dB")
+    # (설정, ((이론 곡선 하한 dB, 허용 오차 dB), ...)). decay_t가 길수록 꼬리 끝의 대역 혼합 오차가 커진다
+    cases = (("현재 기본값", cfg, ((-20.0, 1.0), (-30.0, 2.5))),
+             ("이전 기본값", verify.LEGACY_REF_CONFIG, ((-30.0, 2.0),)))
+    for name, case, limits in cases:
+        for f in (4000 * np.sqrt(2), 8000 * np.sqrt(2)):
+            amp = core._decay_masks(np.array([f]))[:, 0] @ core._band_amplitudes(t, case)
+            theory = core.envelope_db_for(t, case, acoustics.decay_time_at(f, case.decay_t, 1.0))
+            for floor, limit in limits:
+                use = theory >= floor
+                error = float(np.abs(20 * np.log10(amp[use]) - theory[use]).max())
+                print(f"    {name} 크로스오버 {f:.0f} Hz, {floor:.0f} dB까지 최대 오차 {error:.2f} dB (한계 {limit})")
+                check(error <= limit, f"{name} {f:.0f} Hz 감쇠 곡선 오차 {error:.2f} dB ({floor:.0f} dB까지)")
 
     flat = dataclasses.replace(cfg, freq_decay=0.0)
     check(core.build_freq_decay_tables(None, flat, {}) == (None, None), "freq_decay=0인데 oct_rho/r_eq가 있음")

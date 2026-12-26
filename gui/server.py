@@ -22,7 +22,7 @@ import numpy as np
 from .jobs import ApiError, ConflictError, JobManager, choice, resolve_config
 from .jobs import kill_tree, modify_brir, layouts
 from .update import UpdateChecker
-from brir_modifier import __version__, acoustics, core, profiles  # jobs가 scripts 경로를 등록한 뒤에 가져온다
+from brir_modifier import __version__, acoustics, core  # jobs가 scripts 경로를 등록한 뒤에 가져온다
 
 GUI_DIR = Path(__file__).resolve().parent
 DIALOG = GUI_DIR / "dialog.py"
@@ -190,7 +190,7 @@ def bootstrap(no_browser):
         "version": __version__,
         "defaults": dataclasses.asdict(core.ShapeConfig()),
         "ranges": core.CONFIG_RANGES,
-        "profiles": profiles.list_profiles(),
+        "shape_keys": list(core.SHAPE_KEYS),
         "preset_seed_pool": modify_brir.PRESET_SEED_POOL,
         "layouts": [{"name": name, "n_channels": spec.n_channels, "speakers": [s.name for s in spec.speakers]}
                     for name, spec in layouts.BUILTIN_LAYOUTS.items()],
@@ -328,9 +328,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(404, "not_found", "없는 경로입니다")
         self._authorize()
         if url.path == "/api/bootstrap":
-            with self.server.preview._lock:  # 프로필 요약도 solve_transition을 쓴다
-                data = bootstrap(self.server.no_browser)
-            self._json(200, data)
+            self._json(200, bootstrap(self.server.no_browser))
         elif url.path == "/api/state":
             try:
                 since = int(parse_qs(url.query).get("since", ["0"])[0])

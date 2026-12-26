@@ -28,7 +28,7 @@ import numpy as np  # noqa: E402
 from gui import jobs as gui_jobs  # noqa: E402
 from gui.server import create_server  # noqa: E402
 from gui.update import RELEASES_URL, UpdateChecker, parse_version  # noqa: E402
-from brir_modifier import __version__, acoustics, core, layouts, profiles  # noqa: E402
+from brir_modifier import __version__, acoustics, core, layouts  # noqa: E402
 from test_universal import LAYOUT_51, check, make_brir, write_wav  # noqa: E402
 
 QUICK = {"seed_pool": 4, "early_ap_seed_pool": 3, "early_control_count": 20, "workers": 1}
@@ -413,7 +413,7 @@ def test_preview_matches_core():
             trans = core.solve_transition(cfg.early_db, cfg.late_db, cfg)
             t, low_t = indices(reply["t_ms"]), indices(reply["low_t_ms"])
             check(350 <= len(t) <= 450 and t[0] == 0 and t[-1] == core.ms(1000), f"가로축이 다름: {len(t)}")
-            check(low_t[0] == core.ms(50) and low_t[-1] == core.ms(1000), "저역 가로축이 다름")
+            check(low_t[0] == core.ms(cfg.early_end_ms) and low_t[-1] == core.ms(1000), "저역 가로축이 다름")
             pairs = (("current_db", expected(trans["P_target"][t])),
                      ("default_db", expected(base_trans["P_target"][t])),
                      ("low_db", expected(trans["P_late"][low_t] * core.lin(cfg.low_rel_db))))
@@ -606,35 +606,23 @@ def test_layout_candidates_and_renamed_30ch():
         check(any("hesuvi.wav" in note for note in result["notes"]), f"파일명 안내가 없음: {result['notes']}")
 
 
-def test_profiles():
+def test_default_shape():
+    wanted = {"early_db": -4.5, "late_db": -5.5, "low_rel_db": -12.0, "plateau_ms": 100.0, "decay_t": 1.0,
+              "freq_decay": 1.0, "itdg_ms": 22.0, "early_end_ms": 60.0, "buildup_end_ms": 50.0,
+              "air_start_hz": 4000.0, "air_max_db": -3.0, "early_peak_rel_db": -8.0}
     with running_server() as (_, client):
         boot = client.get("/api/bootstrap")
-        found = boot["profiles"]
-        check([p["id"] for p in found] == ["default", "large_hall_5m", "large_theater"], f"프로필 목록: {found}")
-        keys = set(found[0]["config"])
-        for profile in found:
-            for key in ("name", "room_size", "distance", "reverb_time", "note"):
-                check(isinstance(profile[key], str) and profile[key], f"{profile['id']}: {key} 없음")
-            check("summary" not in profile, f"{profile['id']}: summary가 남아 있음")
-            check(set(profile["config"]) == keys and keys <= set(boot["defaults"]), f"{profile['id']}: 필드가 다름")
-        check(all(boot["defaults"][k] == v for k, v in found[0]["config"].items()), "default 프로필이 기본값과 다름")
-        check(found == json.loads(json.dumps(profiles.list_profiles())), "카드가 profiles.list_profiles()와 다름")
-        for profile in found:
-            room = client.post("/api/preview", {"config": profile["config"]})["room_metrics"]
-            text = acoustics.format_room_summary(room)
-            check(all(profile[k] == v for k, v in text.items()), f"{profile['id']}: 카드 문구 {text}")
+        check(boot["shape_keys"] == list(core.SHAPE_KEYS), f"shape_keys: {boot['shape_keys']}")
+        check("profiles" not in boot, "프로필이 남아 있음")
+        check(set(wanted) == set(core.SHAPE_KEYS), "음향 필드 목록이 다름")
+        got = {k: boot["defaults"][k] for k in wanted}
+        check(got == wanted, f"기본값이 다름: {got}")
 
-        reply = client.post("/api/preview", {"config": found[1]["config"]})
-        got = reply["normalized_config"]
-        check((got["itdg_ms"], got["early_end_ms"], got["buildup_end_ms"]) == (22.0, 60.0, 50.0), f"창: {got}")
-        check(reply["is_default_profile"] is False and reply["low_t_ms"][0] == 60.0, "대형 홀 미리보기가 다름")
-
-        reply = client.post("/api/preview", {"config": found[2]["config"]})
-        got = reply["normalized_config"]
-        expected = {"early_db": -5.0, "late_db": -7.0, "low_rel_db": -12.0, "plateau_ms": 170.0,
-                    "itdg_ms": 22.0, "early_end_ms": 60.0, "buildup_end_ms": 50.0}
-        check(all(got[k] == v for k, v in expected.items()), f"대형 시어터 설정: {got}")
-        check(reply["is_default_profile"] is False and reply["low_t_ms"][0] == 60.0, "대형 시어터 미리보기가 다름")
+        reply = client.post("/api/preview", {"config": boot["defaults"]})
+        check(reply["is_default_profile"] is True and reply["low_t_ms"][0] == 60.0, "기본값 미리보기가 다름")
+        text = acoustics.format_room_summary(reply["room_metrics"])
+        check(text == {"room_size": "약 19 × 19 × 8 m", "distance": "약 3.8 m", "reverb_time": "T30 1.00 s"},
+              f"공간 요약: {text}")
 
         old = {"early_db": -4.0, "late_db": -8.0, "low_rel_db": -9.0, "plateau_ms": 160, "decay_t": 0.9}
         got = client.post("/api/preview", {"config": old})["normalized_config"]
@@ -643,7 +631,7 @@ def test_profiles():
 
 def test_inspect_key_window():
     base = gui_jobs.make_inspect_key("in.wav", "auto", "auto", core.ShapeConfig())
-    for change in ({"itdg_ms": 21.0}, {"early_end_ms": 55.0}, {"buildup_end_ms": 35.0}):
+    for change in ({"itdg_ms": 21.0}, {"early_end_ms": 62.0}, {"buildup_end_ms": 35.0}):
         key = gui_jobs.make_inspect_key("in.wav", "auto", "auto", core.ShapeConfig(**change))
         check(key != base, f"{change}: 진단 키가 그대로")
     with tempfile.TemporaryDirectory() as tmp, fake_cli(tmp), running_server() as (_, client):
@@ -743,7 +731,7 @@ def test_update_check():
 
 
 TESTS = [test_update_check, test_security_and_mime, test_config_defaults_and_preservation, test_preview_matches_core,
-         test_profiles, test_inspect_key_window,
+         test_default_shape, test_inspect_key_window,
          test_exit_codes_and_corrupt_report, test_exclusive_copy_no_overwrite, test_cancel_workers2_cleanup,
          test_gui_cli_sha256_match, test_layout_candidates_and_renamed_30ch]
 
