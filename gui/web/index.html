@@ -108,11 +108,18 @@
         </div>
       </div>
       <div id="profiles" class="profiles" role="group" aria-label="공간 프로필"></div>
+      <dl id="room-metrics" class="room-metrics" aria-label="공간 추정">
+        <div id="kpi-room" tabindex="0"><dt>등가 공간</dt><dd>–</dd><dd class="sub"></dd></div>
+        <div id="kpi-distance" tabindex="0"><dt>음원 거리</dt><dd>–</dd><dd class="sub"></dd></div>
+        <div id="kpi-ratio" tabindex="0"><dt>임계 거리 비율</dt><dd>–</dd><dd class="sub"></dd></div>
+        <div id="kpi-decay" tabindex="0"><dt>실효 잔향</dt><dd>–</dd><dd class="sub"></dd></div>
+      </dl>
       <div class="graph">
         <div class="graph-bar">
           <span class="key current">현재 목표</span>
           <span class="key default">기본값</span>
           <span class="key low">저역(개략)</span>
+          <span class="key hf" id="key-hf" hidden>고역 8 kHz</span>
           <div class="seg push" role="group" aria-label="시간 범위">
             <button type="button" data-span="250" aria-pressed="false">250 ms</button>
             <button type="button" data-span="1000" aria-pressed="true">1 s</button>

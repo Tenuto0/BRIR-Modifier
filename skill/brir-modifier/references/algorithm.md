@@ -1,6 +1,6 @@
 # 알고리즘
 
-코드: `scripts/brir_modifier/`(`core.py`, `io.py`, `early_fallback.py`, `layouts.py`, `verify.py`).
+코드: `scripts/brir_modifier/`(`acoustics.py`, `dsp.py`, `core.py`, `io.py`, `early_fallback.py`, `layouts.py`, `verify.py`).
 
 ## 파이프라인
 
@@ -36,11 +36,19 @@
 ## 직접음
 
 - 저역(120~250 Hz 아래)은 전체 길이를 유지하고, 중역은 `t0+12~15 ms`, 고역(400~700 Hz 위)은 `t0+5~7 ms`에서 닫는다.
-- 150~400 Hz 직접음 ILD는 양귀 합 에너지를 유지하며 최대 ±1 dB까지 줄인다.
+- 150~400 Hz 직접음 ILD는 거리 연동 강체 구 물리 목표 ILD로 보정한다(ITD 보존, [저역 ILD 보정](#저역-ild-보정)).
 - 500 Hz~2 kHz는 좌우 쌍의 총 ILD가 원본 +0.45 dB를 넘을 때만 줄인다. 직접음 ILD 순서를 보호한다.
 - 위쪽 대역은 `t0+15~45 ms`에 0으로 줄고, 120~150 Hz 아래 꼬리는 125 Hz 감쇠 시간이 길면 추가로 감쇠한다.
 
 직접음은 ILD 보정과 게이트를 거친 신호이므로 원본과 비트 단위로 같지는 않다.
+
+### 저역 ILD 보정
+
+- **목표:** Duda & Martens(1998) 강체 구(반지름 `8.75 cm`) 전달함수의 `150~400 Hz` 대역 에너지 비를 음원 쪽 ILD로 쓴다. 거리 `r`은 [등가 공간 추정](#등가-공간-추정)의 음원 거리(전이를 풀지 않은 닫힌 식)다. 왼쪽 음원(`az < 0`)은 `+`, 오른쪽은 `-`(L/R dB)다.
+- **제외:** 센터 역할 채널과 `|cos(el)·sin(|az|)| < 0.05`(정중면)인 채널.
+- **방법:** 두 귀 에너지 합을 유지하는 귀별 이득을 영위상 FIR로 적용해 ITD를 보존한다. 직접음 창(`t0+10~12 ms`에서 닫음)에서 다시 재며 맞춘다.
+- **상한:** 귀별 이득은 `±1 dB`. 넘으면 목표를 현재 값 쪽으로 당기고(`lam *= 0.98/gmax`), 잔차가 `0.05 dB` 이상이면 절반으로 줄여 최대 4회 시도한다. 모두 실패하면 보정하지 않는다(`reason: 미수렴`).
+- **기록(`CoreResult.low_ild_info`):** `applied`, `eligible`, `ild_before_db`, `ild_after_db`, `target_db`, `target_distance_m`, `alpha`(목표까지 간 비율), `gain_l_db`, `gain_r_db`, `clamped`, `converged`, 실패 시 `reason`.
 
 ## 초기반사 (`t0+20~61.5 ms`)
 
@@ -69,9 +77,21 @@
    - `all_valid`: 지상에 없으면 조건을 만족하는 전체 채널
    - `kernel_fallback`: 모두 없으면 직접음 커널과 확산음장 IC
 2. **HRTF 확산 기저:** 직접음 커널(`t0-1 ms ~ t0+6 ms`)로 잡음을 여러 방향에서 합성한다. 280 Hz 아래는 확산음장 상관 `sinc(2·f·0.18/343)`을 가진 잡음으로 바꾼다.
-3. **STFT 투영:** 창 `4096/8192/16384`에서 크기와 귀 간 위상차를 동시에 target에 맞춘다(최대 4회).
+3. **STFT 투영:** 원형 STFT 창 2개 `(4096, 16384)`에서 크기와 귀 간 위상차를 동시에 target에 맞춘다(최대 3회).
 4. 동상 영위상 셸프(180~280 Hz) 분해, HPF(120 Hz, center는 170 Hz), EQ, 정규화.
 5. **포락선**을 맨 마지막에 곱한다. 42~58 ms에서 페이드인한다.
+
+### 음색 EQ
+
+지상 채널의 평균 스펙트럼을 원본에 맞추는 초기반사 EQ와 후기 EQ다.
+
+1. **해석적 사전 수렴:** 렌더 전에 근사 합성(EQ 0, 이론 이득, E1과 리미터 생략)의 스펙트럼으로 4회 반복해 EQ를 정한 뒤 초기 렌더를 한다.
+2. **실측 안전망:** 초기 렌더의 편차가 250 Hz~8 kHz `±1.05 dB`, 63~200 Hz `-0.1 ~ +2.1 dB` 안이면 EQ를 그대로 둔다. 벗어나면 실측으로 한 번 갱신하고, 바뀐 폭이 충분할 때만 다시 렌더한다. 검증 허용치(`±1.5 dB`, `-0.5 ~ +2.5 dB`)는 바뀌지 않는다.
+3. 중역 ILD 2차 보정으로 직접음이 바뀌면 실측으로 다시 갱신한다(안전 범위와 무관).
+
+## 병렬 처리
+
+채널과 시드 단위 작업을 `workers`개의 스레드로 나눈다. 메인 스레드가 채널·시드 순서로 결과를 합치므로 `workers=1`과 `8`의 출력은 같다(기준 9.1.4, 세 프로필에서 확인).
 
 ### 포락선
 
@@ -83,7 +103,36 @@ h(t)   = w * (u/2 - sin(pi*u) / (2*pi)) + max(t - (p + w/2), 0)
 env_dB = -(60 / T) * h(t)
 ```
 
-기본값에서는 50~180 ms 평탄, 180~220 ms `C²` 전이, 이후 `T=0.72 s` 일정 지수 감쇠다. 기본이 아닌 `plateau_ms`/`decay_t`에서는 `w = min(40, max(10, 2·(plateau_ms-50))) ms`다.
+기본값에서는 50~180 ms 평탄, 180~220 ms `C²` 전이, 이후 `T=0.72 s` 일정 지수 감쇠다. `plateau_ms ≥ early_end_ms + 20`이므로 전이 폭은 설정과 관계없이 40 ms다.
+
+### 고역 감쇠 (`freq_decay`)
+
+ISO 9613-1 순수 공기 흡수(`20 °C`, `50 %`, `101.325 kPa`)만 주파수별 감쇠에 더한다. 표면 흡음은 전 대역에서 같다고 본다.
+
+```text
+da(f)   = max(alpha(f) - alpha(1 kHz), 0)          # dB/m
+1/T(f)  = 1/T + freq_decay * 343 * da(f) / 60
+```
+
+- `4, 8, 16 kHz`의 감쇠 곡선을 1옥타브 폭 상보 raised-cosine 대역(합 1)으로 섞어 후기 잔향에만 적용한다. 평탄 구간에서는 대역 간 차이가 없다.
+- 플래토 검증의 이론 곡선(`oct_rho`)과 음색 EQ(`r_eq`)는 이 감쇠를 의도한 것으로 반영해 되돌리지 않는다. `freq_decay=0`이면 둘 다 없다.
+- `air_max_db`(초기반사 공기 흡수)와는 별개다.
+
+### 등가 공간 추정
+
+`acoustics.estimate_room`의 계산이다. `T = decay_t`, `b = early_end_ms`.
+
+```text
+W_mix = 0.45 * (b - 12)          # Lindau et al. 2012: t_mp = 20*V/S + 12, V/S = W/9
+W_T   = 55.9 * 0.30 * T          # Eyring, a0 = -ln(1 - alpha_bar) = 0.30
+W = D = sqrt(W_mix * W_T)        # 두 추정의 기하 평균
+H = 0.4 * W,  V = 0.4 * W^3      # 1:1:0.4 형상
+d_c    = 0.057 * sqrt(Q * V / T) # Q = 2.5
+r/d_c  = sqrt(E_rev / D_direct)  # 전이 풀이가 있으면 pre50 + post50, 없으면 10^(early_db/10) + 10^(late_db/10)
+r      = d_c * r/d_c
+```
+
+`V`와 `d_c`는 `early_db`, `late_db`와 무관하다. `T30`은 직접음과 설계 목표 밀도의 역적분에서 `-5~-35 dB`를 회귀해 구한다. 모두 등가 추정치이며 실측 공간이 아니다.
 
 ### 레벨 정의
 
@@ -106,6 +155,7 @@ E(t0+50 ms~)   = D * 10^(late_db/10)
 | `low_rel_db` | -12.0 | 저역 50 ms 이후의 추가 상대 레벨 |
 | `plateau_ms` | 200.0 | 평탄 구간의 끝 |
 | `decay_t` | 0.72 | 이후의 감쇠 시간 T(s) |
+| `freq_decay` | 1.0 | 공기 흡수 기반 고역 감쇠 (0 ~ 1) |
 | `itdg_ms` | 20.0 | 초기 지연 갭 `a` (18 ~ 25) |
 | `early_end_ms` | 50.0 | 초기 구간 끝 `b` (45 ~ 65, `b-a`는 25 ~ 40) |
 | `buildup_end_ms` | 0.0 | 빌드업 끝. 0이면 없음, 아니면 `a+10 ~ b-10` |
@@ -131,7 +181,7 @@ DRR, C50, C80 등 표준 지표의 창은 고정이다. 빌드업이 있으면 `
 
 프로필(`profiles.py`)은 위 음향 값 묶음이며 시드와 `workers`는 바꾸지 않는다.
 
-`base_seed`(20261220), `seed_pool`(12), `early_ap_seed_pool`(12), `early_control_count`(200), `workers`(라이브러리 기본 1, CLI·GUI 미지정 시 자동 `max(1, min(8, CPU//2))`)는 `--config` JSON으로 바꿀 수 있다. 결과는 시드 기반이라 같은 환경과 설정에서 재현되며, `workers` 수에 따라 달라지지 않는다(합성 5.1과 기준 9.1.4 `workers=1` vs `8`에서 `out_f64` 일치 확인).
+`base_seed`(20261220), `seed_pool`(12), `early_ap_seed_pool`(12), `early_control_count`(200), `workers`(라이브러리 기본 1, CLI·GUI 미지정 시 자동 `max(1, min(8, CPU//2))`)는 `--config` JSON으로 바꿀 수 있다. 결과는 시드 기반이라 같은 환경과 설정에서 재현되며, `workers`(스레드 수)에 따라 달라지지 않는다.
 
 ## 검증 3분류
 
@@ -139,10 +189,11 @@ DRR, C50, C80 등 표준 지표의 창은 고정이다. 빌드업이 있으면 `
 
 | 분류 | 항목 |
 | --- | --- |
-| `invariant` | `format`, `finite`, `silent_zero`, `tail_zero`, `lfe_consistency`, `direct_preserved` |
+| `invariant` | `format`, `finite`, `silent_zero`, `tail_zero`, `lfe_consistency`, `unmapped_passthrough`, `direct_preserved` |
 | `target` | 직접음 보존·ILD·ITD, 초기반사 자기상관·상호상관·IC·ILD·리플, 구간 에너지, DRR/C50/C80, 플래토 구간비, 500 ms ETC(200 Hz HPF), 전이 40~65 ms, 스펙트럼, 총 ILD, 후기 IC, 팬텀, 클립 |
-| `advisory` | `etc_500ms_median_broadband`, `kurtosis_hi`, `kurtosis_250_mean`, `tot_ild_pair_clamped` |
+| `advisory` | `etc_500ms_median_broadband`, `kurtosis_hi`, `kurtosis_250_mean`, `tot_ild_pair_clamped`, `low_ild_clamped` |
 
+- `low_ild_target`(`target`): 보정 대상이고 상한에 걸리지 않고 수렴한 채널은 저역 ILD가 목표에서 `0.1 dB` 안이어야 한다. 상한에 걸리거나 미수렴한 채널이 있으면 `low_ild_clamped`(`advisory`)가 남는다.
 - 기본 프로필이 아니면 DRR/C50/C80 하한과 정점 한계가 설정에 맞춰 이동하고, `etc_500ms_median_200hz`는 `advisory`가 된다.
 - 지상 채널에 `synthetic`이 있으면 `spectrum_250_8k`, `spectrum_63_200`은 `advisory`가 된다.
 - `synthetic` 채널에는 `early_ap_lti_ild`, `early_ap_lti_ic`, `early_ic_preserve`, `early_ild_preserve`를 적용하지 않는다.
@@ -158,6 +209,7 @@ DRR, C50, C80 등 표준 지표의 창은 고정이다. 빌드업이 있으면 `
 
 - **WL/WR 총 ILD:** 기준 결과에서 쌍 평균이 원본보다 `+0.635 dB`로 ±0.6 dB를 넘는다. 직접음 ILD 순서(BL → WL → SL)를 지키는 상한 때문이며, 이 도구는 상한에 걸린 쌍을 `advisory`로 분류한다.
 - **후기 ILD 시간 변동:** 기준 결과에서 50 ms 창 ILD의 시간 표준편차가 투영 전 원시 합성의 약 70%(채널별 64~76%)였다.
+- 직접음 창에 강한 초저역(예: `60 Hz` 방 모드)이 있으면 `150~400 Hz`로 새는 에너지를 필터로 바꿀 수 없어 저역 ILD 보정이 미수렴(무보정)할 수 있다.
 - `large_hall_5m` 프로필의 청감은 이 구현에서 실청으로 승인하지 않았다.
 - `synthetic` 폴백은 원본 반사를 옮기는 방식과 다르다. 반사 패턴이 측정한 방을 반영하지 않는다.
 - 2.055 s를 넘는 입력은 꼬리를 자른다. 20~120 Hz의 버린 에너지가 -30 dB를 넘으면 `advisories`에 기록한다.
@@ -166,6 +218,6 @@ DRR, C50, C80 등 표준 지표의 창은 고정이다. 빌드업이 있으면 `
 
 ## 검증 상태
 
-- 승인 기준(9.1.4 표준 32ch, 13채널 실측 BRIR, 48 kHz, `min t0 = 23.94 ms`, 2.055 s): 핵심 함수 `run_core`의 결과가 승인 WAV와 `np.array_equal = True`.
-- 합성 입력 범용 테스트 10종 통과(형식, 유한성, 리샘플 이득, 결정론성, 폴백 등).
+- 승인 기준(9.1.4 표준 32ch, 13채널 실측 BRIR, 48 kHz, `min t0 = 23.94 ms`, 2.055 s): 이전 버전의 `run_core` 결과는 승인 WAV와 `np.array_equal = True`였다. 저역 꼬리 감쇠의 저역 필터 이중 적용 수정과 고속화 재설계(원형 STFT 2-window 투영, 시드 탐색, 해석적 EQ)로 **비트 일치를 보장하지 않으며, 청감 재승인이 필요하다.**
+- 합성 입력 범용 테스트 17종 통과(형식, 유한성, 리샘플 이득, 결정론성, 폴백 등).
 - **기준 외 실측 BRIR과 `synthetic` 폴백의 청감은 실청 미확인.**

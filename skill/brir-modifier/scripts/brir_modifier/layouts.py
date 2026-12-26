@@ -12,7 +12,9 @@ import zlib
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.signal import butter, sosfiltfilt
+from scipy.signal import sosfiltfilt
+
+from .dsp import bp_sos, itd_from_filtered
 
 ROLES = ("front", "center", "side_rear", "ceiling", "lfe")
 
@@ -54,6 +56,7 @@ TRUEHD_13CH_ORDER = ("FL", "FR", "FC", "BL", "BR", "SL", "SR",
                      "TFL", "TFR", "TSL", "TSR", "TBL", "TBR")  # 7.0.6
 
 ICHL_MAX_BYTES = 4096
+STEREO_2CH_HEADER = "# layout: stereo-2ch"  # 트랙 이름만으로는 center 배치를 복원할 수 없다
 
 
 @dataclass(frozen=True)
@@ -68,6 +71,12 @@ class Speaker:
     def __post_init__(self):
         if self.role not in ROLES:
             raise ValueError(f"{self.name}: role은 {ROLES} 중 하나여야 합니다: {self.role}")
+
+    def pair(self, x):
+        """(n, 2) 두 귀 신호. 인접 트랙이면 뷰, 아니면 연속 배열 사본."""
+        if self.right_idx == self.left_idx + 1:
+            return x[:, self.left_idx:self.left_idx + 2]
+        return np.ascontiguousarray(x[:, [self.left_idx, self.right_idx]])
 
 
 def canonical_seed_id(name: str) -> int:
@@ -122,23 +131,8 @@ class LayoutSpec:
                 out.append(sp)
         return sorted(out, key=lambda s: (canonical_seed_id(s.name), s.name))
 
-    def lr_pairs(self):
-        return [g for g in group_pairs(self.speakers) if len(g) == 2]
-
-    def side_rear_pairs(self):
-        return [g for g in self.lr_pairs() if g[0].role == "side_rear"]
-
-    def ground_speakers(self):
-        return [s for s in self.speakers if s.role not in ("ceiling", "lfe")]
-
-    def ceiling_speakers(self):
-        return [s for s in self.speakers if s.role == "ceiling"]
-
     def lfe_speaker(self):
         return next((s for s in self.speakers if s.role == "lfe"), None)
-
-    def canonical_seed_id(self, name):
-        return canonical_seed_id(name)
 
     def describe(self):
         return {"name": self.name, "n_channels": self.n_channels,
@@ -247,9 +241,14 @@ def load_layout_json(path):
 
 
 def parse_channels_sidecar(path, n_channels=None):
-    """'FL-left FL-right ...' 형식(줄, 쉼표, 공백 구분)의 트랙 이름 목록."""
+    """'FL-left FL-right ...' 형식(줄, 쉼표, 공백 구분)의 트랙 이름 목록.
+
+    첫 줄이 '# layout: stereo-2ch'면 FL 1개를 정면(center, az=0)으로 읽는다.
+    """
     with open(path, encoding="utf-8-sig") as fh:
-        text = "\n".join(line.split("#", 1)[0] for line in fh)
+        lines = fh.readlines()
+    stereo_2ch = bool(lines) and lines[0].strip().lower() == STEREO_2CH_HEADER
+    text = "\n".join(line.split("#", 1)[0] for line in lines)
     tokens = [t for t in re.split(r"[\s,;]+", text) if t]
     if n_channels is not None and len(tokens) != n_channels:
         raise ValueError(f"사이드카의 트랙 수({len(tokens)})와 입력 트랙 수({n_channels})가 다릅니다")
@@ -263,6 +262,9 @@ def parse_channels_sidecar(path, n_channels=None):
             raise ValueError(f"사이드카 항목 형식이 잘못되었습니다: {token} (예: FL-left)")
         name = m.group(1).upper() if m.group(1).upper() in DEFAULT_DIRS else m.group(1)
         tracks.append(f"{name}-{'left' if m.group(2)[0].lower() == 'l' else 'right'}")
+    if stereo_2ch and sorted(t for t in tracks if t != "UNUSED") == ["FL-left", "FL-right"]:
+        speaker = make_speaker("FL", tracks.index("FL-left"), tracks.index("FL-right"), az=0, el=0, role="center")
+        return make_layout("stereo-2ch", len(tracks), [speaker])
     return layout_from_tracks("sidecar", tracks)
 
 
@@ -276,8 +278,9 @@ def find_sidecar(path):
 
 
 def write_channels_sidecar(path, layout):
+    header = f"{STEREO_2CH_HEADER}\n" if layout.name == "stereo-2ch" else ""
     with open(path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write("\n".join(layout.channel_labels) + "\n")
+        fh.write(header + "\n".join(layout.channel_labels) + "\n")
 
 
 def read_ichl_tracks(path, n_channels):
@@ -456,20 +459,7 @@ def resolve_layout(n_channels, layout_arg="auto", sidecar_path=None, wav_path=No
 
 
 def _direct_band(pair_seg, fs, lo, hi):
-    sos = butter(4, [lo, hi], "bandpass", fs=fs, output="sos")
-    return sosfiltfilt(sos, pair_seg, axis=0)
-
-
-def _itd_us(y, fs):
-    """양수면 왼쪽 귀가 늦다(오른쪽이 먼저)."""
-    nfft = 1 << int(np.ceil(np.log2(2 * len(y))))
-    r = np.fft.irfft(np.fft.rfft(y[:, 0], nfft) * np.conj(np.fft.rfft(y[:, 1], nfft)), nfft)
-    lag = int(round(fs / 1000))
-    v = np.r_[r[-lag:], r[:lag + 1]]
-    i = int(np.clip(np.argmax(v), 1, len(v) - 2))
-    a, b, c = v[i - 1], v[i], v[i + 1]
-    frac = 0.5 * (a - c) / (a - 2 * b + c + 1e-30)
-    return float((i - lag + frac) / fs * 1e6)
+    return sosfiltfilt(bp_sos(lo, hi, fs), pair_seg, axis=0)
 
 
 def check_track_swap(x, fs, layout, t0s):
@@ -479,14 +469,15 @@ def check_track_swap(x, fs, layout, t0s):
         if sp.role == "lfe" or sp.name not in t0s or abs(sp.az_deg) < 20 or abs(sp.az_deg) >= 180:
             continue
         end = min(t0s[sp.name] + int(round(0.005 * fs)), len(x))
-        seg = np.stack([x[:end, sp.left_idx], x[:end, sp.right_idx]], 1).astype(np.float64)
+        seg = np.array(sp.pair(x[:end]), dtype=np.float64)  # 아래에서 고치므로 사본
         n = min(int(round(0.001 * fs)), end)
         seg[end - n:] *= (0.5 + 0.5 * np.cos(np.pi * np.arange(n) / n))[:, None]
         seg = np.vstack([seg, np.zeros((int(round(0.05 * fs)), 2))])
         e = np.sum(_direct_band(seg, fs, 500, 4000) ** 2, axis=0)
         i = 0 if sp.az_deg < 0 else 1
         ild = float(10 * np.log10(max(e[i], 1e-30) / max(e[1 - i], 1e-30)))
-        itd = _itd_us(_direct_band(seg, fs, 500, 1500), fs)
+        y = _direct_band(seg, fs, 500, 1500)
+        itd = itd_from_filtered(y, fs, 1 << int(np.ceil(np.log2(2 * len(y)))))
         reasons = []
         if not ild > -0.5:
             reasons.append("ild")
@@ -502,12 +493,12 @@ def analyze_lfe(x, layout):
     sp = layout.lfe_speaker()
     if sp is None:
         return {"lfe_mode": "silent", "present": False}
-    lfe = np.stack([x[:, sp.left_idx], x[:, sp.right_idx]], 1)
+    lfe = np.ascontiguousarray(sp.pair(x))  # 합산 순서를 배치와 무관하게 고정
     if not np.any(lfe):
         return {"lfe_mode": "silent", "present": True}
     fc_sp = next((s for s in layout.speakers if s.name == "FC" and s.role != "lfe"), None)
     if fc_sp is not None:
-        fc = np.stack([x[:, fc_sp.left_idx], x[:, fc_sp.right_idx]], 1)
+        fc = np.ascontiguousarray(fc_sp.pair(x))
         if np.any(fc):
             a = float(np.sum(lfe * fc) / max(np.sum(fc * fc), 1e-30))
             residual = float(np.sqrt(np.mean((lfe - a * fc) ** 2)) / max(np.sqrt(np.mean(lfe ** 2)), 1e-30))

@@ -5,6 +5,7 @@ import numpy as np
 from scipy.signal import butter, fftconvolve, lfilter
 
 from . import core, layouts
+from .dsp import density_flatten
 
 MODES = ("shift", "ceil", "synthetic")
 AMP_NEED_MAX_DB = 12.0
@@ -28,7 +29,7 @@ def classify_early_modes(x_48, active_speakers, t0s, noise_floor_info, target_ea
         rows = []
         for sp in group:
             t0 = t0s[sp.name]
-            m = core.bp(np.stack([x_48[:, sp.left_idx], x_48[:, sp.right_idx]], 1), "mid")
+            m = core.bp(sp.pair(x_48)[:t0 + core.ms(100)], "mid")  # t0+45ms까지만 읽는다
             direct = max(core.energy(m, 0, t0 + core.ms(5)), 1e-30)
             d_5_30 = core.energy(m, t0 + core.ms(5), t0 + core.ms(30)) / 25.0
             d_30_45 = core.energy(m, t0 + core.ms(30), t0 + core.ms(45)) / 15.0
@@ -81,8 +82,13 @@ def _map_direction(name, active_names, speaker_dirs, hrtf_weights):
 
 def synthetic_early(ch_name, kernels, hrtf_weights, active_names, speaker_dirs, t0, ap_seed, flatten_beta,
                     base_seed, win):
-    """win.a~win.mask_end(기본 20~60ms) 이산 반사 12방향 + 채널 올패스 + 밀도 평탄화. 반환: (er_raw, ref_raw, info)."""
-    n_len, ms = core.N, core.ms
+    """win.a~win.mask_end(기본 20~60ms) 이산 반사 12방향 + 채널 올패스 + 밀도 평탄화. 반환: (er_raw, ref_raw, info).
+
+    er_raw와 ref_raw는 원본 반사 방식과 같은 앞부분 길이(core.early_length)다.
+    """
+    ms = core.ms
+    n_len = core.early_length(t0, win)
+    work = min(core.N, n_len + core.AP_LEN)  # 올패스 지연 보상이 읽는 여유
     idx = layouts.canonical_seed_id(ch_name)
     rng = np.random.default_rng([base_seed, ap_seed, 3, idx])
     az, el = speaker_dirs[ch_name]
@@ -91,43 +97,50 @@ def synthetic_early(ch_name, kernels, hrtf_weights, active_names, speaker_dirs, 
     n = int(round(REFLECTION_COUNT * (win.mask_end - win.a) / 40.0))
     times = win.a + (np.arange(n) + rng.uniform(0.1, 0.9, n)) * (win.mask_end - win.a) / n
     amps = rng.uniform(0.7, 1.2, n)
-    probs = np.array(LEFT_PROBS)
+
+    # 반사별 난수를 한 번에 만든다. 반사 i의 확산 펄스는 diffs[offsets[i]:offsets[i] + lengths[i]]
+    names = rng.choice(len(LEFT_NAMES), n, p=np.array(LEFT_PROBS))
+    lengths = rng.integers(ms(2), ms(4) + 1, n)
+    taps = np.maximum(8, (lengths * 8 / ms(1)).astype(int))
+    first = np.cumsum(taps) - taps
+    pos = ((np.arange(taps.sum()) - np.repeat(first, taps) + rng.uniform(0.1, 0.9, taps.sum()))
+           * np.repeat(lengths / taps, taps)).astype(int)
+    pos[first] = 0
+    signs = rng.choice([-1.0, 1.0], len(pos))
+    offsets = np.cumsum(lengths) - lengths
+    diffs = np.zeros(lengths.sum())
+    np.add.at(diffs, np.repeat(offsets, taps) + pos, signs * np.exp(-1.5 * pos / np.repeat(lengths, taps)))
+    diffs /= np.repeat(np.sqrt(np.add.reduceat(diffs ** 2, offsets)), lengths)
+
+    starts = t0 + (times * core.FS / 1000).astype(int) - ms(1)  # 커널의 직접음이 tau에 오도록 1ms 앞
+    lo, hi = int(starts.min()), int((starts + lengths).max())
     trains, acc, mapping = {}, [0.0, 0.0], {}
-    for tau, amp in zip(times, amps):
+    for i, amp in enumerate(amps):
         total = acc[0] + acc[1] + amp ** 2
         side = 0 if frac_l * total - acc[0] >= (1 - frac_l) * total - acc[1] else 1
         acc[side] += amp ** 2
-        name = str(rng.choice(LEFT_NAMES, p=probs))
+        name = LEFT_NAMES[names[i]]
         if side == 1:
             name = name[:-1] + "R"
         if name not in mapping:
             mapping[name] = _map_direction(name, active_names, speaker_dirs, hrtf_weights)
-        length = int(rng.integers(ms(2), ms(4) + 1))
-        taps = max(8, int(length * 8 / ms(1)))
-        pos = ((np.arange(taps) + rng.uniform(0.1, 0.9, taps)) * length / taps).astype(int)
-        pos[0] = 0
-        diff = np.zeros(length)
-        np.add.at(diff, pos, rng.choice([-1.0, 1.0], taps) * np.exp(-1.5 * pos / length))
-        diff /= np.sqrt(np.sum(diff ** 2))
-        s = t0 + int(tau * core.FS / 1000) - ms(1)  # 커널의 직접음이 tau에 오도록 1ms 앞
-        trains.setdefault(mapping[name], np.zeros(n_len))[s:s + length] += amp * diff
+        s = starts[i] - lo
+        trains.setdefault(mapping[name], np.zeros(hi - lo))[s:s + lengths[i]] += amp * diffs[offsets[i]:offsets[i] + lengths[i]]
 
-    mix = np.zeros((n_len, 2))
-    for name, train in trains.items():
-        mix += fftconvolve(kernels[name], train[:, None], axes=0)[:n_len]
+    mix = np.zeros((work, 2))
+    for name, train in trains.items():  # 반사가 있는 구간만 컨볼루션한다
+        wet = fftconvolve(kernels[name], train[:, None], axes=0)[:work - lo]
+        mix[lo:lo + len(wet)] += wet
     air_b, air_a = butter(1, 8000, "low", fs=core.FS)
     mix = lfilter(air_b, air_a, mix, axis=0)
     h, delay = core.make_allpass(np.random.default_rng([base_seed, ap_seed, 5, idx]))
-    mix = core.allpass_aligned(mix, h, delay)
+    mix = core.allpass_aligned(mix, h, delay, n_len)
     mix = core.hp_causal(mix, 170 if az == 0 and el == 0 else 120)
 
-    mask = core.mask_20_60(t0, win)
+    mask = core.mask_20_60(t0, win, n_len)
     ref = mix * mask
-    e_mid = core.uniform_filter1d(np.mean(core.bp(ref, "mid") ** 2, axis=1), ms(4), mode="constant")
-    level = float(np.median(e_mid[t0 + ms(win.level_a):t0 + ms(win.level_b)]))
-    g_env = np.clip(np.sqrt((level + 1e-30) / (e_mid + level * 1e-3 + 1e-30)), 0.15, 3.5)
-    g_env = core.uniform_filter1d(g_env, ms(3), mode="nearest")[:, None]
-    er = ref * g_env * core.flatten_gain(ref * g_env, flatten_beta) * mask
+    flat, g_env = density_flatten(ref, t0, win.level_a, win.level_b, flatten_beta)
+    er = flat * mask
 
     span = g_env[t0 + ms(win.level_a):t0 + ms(win.level_b), 0]
     info = {"ap_seed": ap_seed, "flatten": flatten_beta, "allpass_delay_samples": delay,

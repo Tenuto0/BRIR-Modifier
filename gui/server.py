@@ -22,7 +22,7 @@ import numpy as np
 from .jobs import ApiError, ConflictError, JobManager, choice, resolve_config
 from .jobs import kill_tree, modify_brir, layouts
 from .update import UpdateChecker
-from brir_modifier import __version__, core, profiles  # jobs가 scripts 경로를 등록한 뒤에 가져온다
+from brir_modifier import __version__, acoustics, core, profiles  # jobs가 scripts 경로를 등록한 뒤에 가져온다
 
 GUI_DIR = Path(__file__).resolve().parent
 DIALOG = GUI_DIR / "dialog.py"
@@ -67,7 +67,15 @@ class Preview:
             except RuntimeError as exc:
                 raise ApiError(422, "solve_failed", str(exc), "config") from exc
         low_index = np.linspace(core.ms(cfg.early_end_ms), self._end, 381).astype(int)
+        hf_8k_db = None
+        if cfg.freq_decay > 0.0:
+            t_s = self._index / core.FS
+            decay_8k = acoustics.decay_time_at(8000, cfg.decay_t, cfg.freq_decay)
+            diff = core.envelope_db_for(t_s, cfg, decay_8k) - core.envelope_db_for(t_s, cfg)
+            hf_8k_db = self._db(trans["P_target"][self._index] * 10.0 ** (diff / 10.0)).tolist()
         return {
+            "room_metrics": acoustics.estimate_room(cfg, trans),
+            "hf_8k_db": hf_8k_db,
             "t_ms": (self._index * 1000 / core.FS).tolist(),
             "current_db": self._db(trans["P_target"][self._index]).tolist(),
             "default_db": self._default,
@@ -189,7 +197,6 @@ def bootstrap(no_browser):
         "cpu_count": os.cpu_count() or 1,
         "recommended_workers": core.recommended_workers(),
         "dialog_available": Dialogs.available(),
-        "missing_packages": [],  # 필수 패키지가 없으면 진입점에서 이미 종료한다
         "app_mode": {"no_browser": no_browser},
     }
 
@@ -321,7 +328,9 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(404, "not_found", "없는 경로입니다")
         self._authorize()
         if url.path == "/api/bootstrap":
-            self._json(200, bootstrap(self.server.no_browser))
+            with self.server.preview._lock:  # 프로필 요약도 solve_transition을 쓴다
+                data = bootstrap(self.server.no_browser)
+            self._json(200, data)
         elif url.path == "/api/state":
             try:
                 since = int(parse_qs(url.query).get("since", ["0"])[0])

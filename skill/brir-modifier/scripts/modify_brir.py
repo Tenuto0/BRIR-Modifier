@@ -13,38 +13,39 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from brir_modifier import __version__, core, early_fallback, layouts, profiles, verify  # noqa: E402
+from brir_modifier import __version__, acoustics, core, early_fallback, layouts, profiles, verify  # noqa: E402
 from brir_modifier import io as brir_io  # noqa: E402
 
 PRESET_SEED_POOL = {"quality": 12, "fast": 4}
 INT_FIELDS = ("base_seed", "seed_pool", "early_ap_seed_pool", "early_control_count", "workers")
 
 
-def build_config(config_path=None, preset=None, profile=None, **overrides):
-    """ShapeConfig 기본값 -> profile -> JSON 설정 -> preset -> 명령행 값 순으로 덮어쓴다."""
+def load_config(path):
+    """설정 JSON을 읽어 검사한 dict. path가 없으면 빈 dict."""
+    if not path:
+        return {}
+    with open(path, encoding="utf-8-sig") as fh:
+        loaded = json.load(fh)
+    if not isinstance(loaded, dict):
+        raise ValueError("설정 JSON은 객체여야 합니다")
+    unknown = set(loaded) - {f.name for f in dataclasses.fields(core.ShapeConfig)}
+    if unknown:
+        raise ValueError(f"알 수 없는 설정 항목: {sorted(unknown)}")
+    return loaded
+
+
+def build_config(config_path=None, preset=None, profile=None, *, loaded=None, **overrides):
+    """ShapeConfig 기본값 -> profile -> JSON 설정 -> preset -> 명령행 값 순으로 덮어쓴다.
+
+    loaded는 load_config()로 이미 읽은 설정이며, 주면 config_path를 다시 읽지 않는다.
+    """
     values = profiles.get_profile(profile)["config"] if profile else {}
-    if config_path:
-        with open(config_path, encoding="utf-8-sig") as fh:
-            loaded = json.load(fh)
-        if not isinstance(loaded, dict):
-            raise ValueError("설정 JSON은 객체여야 합니다")
-        unknown = set(loaded) - {f.name for f in dataclasses.fields(core.ShapeConfig)}
-        if unknown:
-            raise ValueError(f"알 수 없는 설정 항목: {sorted(unknown)}")
-        values.update(loaded)
+    values.update(load_config(config_path) if loaded is None else loaded)
     if preset:
         values["seed_pool"] = PRESET_SEED_POOL[preset]
     values.update({k: v for k, v in overrides.items() if v is not None})
     values = {k: int(v) if k in INT_FIELDS else float(v) for k, v in values.items()}
     return core.ShapeConfig(**values)
-
-
-def _config_sets_workers(config_path):
-    if not config_path:
-        return False
-    with open(config_path, encoding="utf-8-sig") as fh:
-        values = json.load(fh)
-    return isinstance(values, dict) and "workers" in values
 
 
 def prepare(input_path, layout_arg="auto", early_mode="auto", config=None):
@@ -111,6 +112,8 @@ def check_paths(input_path, output_path, report_path):
             raise ValueError(f"이미 있는 파일은 덮어쓰지 않습니다: {target}")
     if _same_file(output_path, report_path):
         raise ValueError("출력과 리포트 경로가 같습니다")
+    if _same_file(report_path, f"{output_path}.channels.txt"):
+        raise ValueError("리포트와 사이드카(.channels.txt) 경로가 같습니다")
     if os.path.isdir(input_path):
         root = os.path.normcase(os.path.abspath(input_path))
         for target in targets:
@@ -147,15 +150,27 @@ def shape_file(input_path, output_path, *, layout_arg="auto", config=None, early
 
     y48 = result.out_f32 if meta.is_exact_canonical else result.out_f64
     y = brir_io.denormalize_from_core(y48, meta, head)
-    brir_io.save_output(output_path, y, loaded.fs, loaded.layout, loaded.file_format, embed_ichl=loaded.from_ichl)
-    with open(output_path, "rb") as fh:
-        digest = hashlib.sha256(fh.read()).hexdigest()
-    report = verify.build_report(
-        result, verification, input_name=loaded.name, output_name=os.path.basename(output_path),
-        input_sha256=loaded.sha256, output_sha256=digest, sample_rate_in=loaded.fs, norm_meta=meta,
-        extra_advisories=notes)
-    with open(report_path, "x", encoding="utf-8") as fh:
-        json.dump(report, fh, ensure_ascii=False, indent=1, allow_nan=False)
+    outputs = [output_path] if loaded.layout.is_standard_layout else [output_path, f"{output_path}.channels.txt"]
+    created = [path for path in outputs if not os.path.exists(path)]  # 실패하면 이번에 만든 파일만 지운다
+    try:
+        brir_io.save_output(output_path, y, loaded.fs, loaded.layout, loaded.file_format,
+                            embed_ichl=loaded.from_ichl)
+        with open(output_path, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        report = verify.build_report(
+            result, verification, input_name=loaded.name, output_name=os.path.basename(output_path),
+            input_sha256=loaded.sha256, output_sha256=digest, sample_rate_in=loaded.fs, norm_meta=meta,
+            extra_advisories=notes)
+        with open(report_path, "x", encoding="utf-8") as fh:
+            created.append(report_path)
+            json.dump(report, fh, ensure_ascii=False, indent=1, allow_nan=False)
+    except BaseException:
+        for path in reversed(created):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        raise
     return report, result
 
 
@@ -170,12 +185,12 @@ def parse_args(argv=None):
     p.add_argument("--config", help="ShapeConfig JSON")
     p.add_argument("--profile", choices=profiles.profile_ids(), help="공간/음향 프로필 (생략 시 default)")
     for name in ("early-db", "late-db", "low-rel-db", "plateau-ms", "decay-t", "itdg-ms", "early-end-ms",
-                 "buildup-end-ms", "air-start-hz", "air-max-db", "early-peak-rel-db"):
+                 "buildup-end-ms", "air-start-hz", "air-max-db", "early-peak-rel-db", "freq-decay"):
         p.add_argument(f"--{name}", type=float)
     p.add_argument("--early-mode", default="auto", choices=("auto", "shift", "ceil", "synthetic"))
     p.add_argument("--head", default="trim", choices=("trim", "full"))
     p.add_argument("--preset", choices=tuple(PRESET_SEED_POOL), help="생략하면 quality")
-    p.add_argument("--workers", type=int, help="후기 시드 평가 프로세스 수(생략 시 --config의 값, 그것도 없으면 자동: max(1, min(8, CPU//2)))")
+    p.add_argument("--workers", type=int, help="후기 시드 평가 스레드 수(생략 시 --config의 값, 그것도 없으면 자동: max(1, min(8, CPU//2)))")
     p.add_argument("--report", help="기본 <output>.report.json")
     p.add_argument("--ignore-polarity-check", action="store_true")
     args = p.parse_args(argv)
@@ -189,26 +204,31 @@ def main(argv=None):
         stream.reconfigure(encoding="utf-8", errors="replace")
     args = parse_args(argv)
     try:
+        loaded = load_config(args.config)
         workers = args.workers
-        if workers is None and not _config_sets_workers(args.config):
+        if workers is None and "workers" not in loaded:
             workers = core.recommended_workers()
         if args.profile and args.config:
             print("참고: --config가 --profile 값을 덮어씁니다", file=sys.stderr)
-        cfg = build_config(args.config, args.preset, args.profile, workers=workers,
+        cfg = build_config(preset=args.preset, profile=args.profile, loaded=loaded, workers=workers,
                            **{key: getattr(args, key) for key in profiles.SHAPE_KEYS})
         if args.inspect:
             prep = prepare(args.input, args.layout, args.early_mode, cfg)
             print(json.dumps(inspection(prep), ensure_ascii=False, indent=1, allow_nan=False))
             return 0
-        report, _ = shape_file(
+        report, result = shape_file(
             args.input, args.output, layout_arg=args.layout, config=cfg, early_mode=args.early_mode,
             head=args.head, report_path=args.report, ignore_polarity=args.ignore_polarity_check,
             progress=lambda message: print(message, flush=True))
-    except (ValueError, RuntimeError, OSError) as exc:
+    except (ValueError, TypeError, OverflowError, RuntimeError, OSError) as exc:
         print(f"오류: {exc}", file=sys.stderr)
         return 1
     gain = report["recommended_gain"]
     print("권장 게인: " + ", ".join(f"{k}={'-' if v is None else format(v, '+.2f')}" for k, v in gain.items()))
+    room = result.room_metrics
+    text = acoustics.format_room_summary(room)
+    print(f"공간 추정: {text['room_size']}, 거리 {text['distance']}, r/dc {room['r_over_dc']:.2f} "
+          f"(DRR {room['drr_db']:+.1f} dB, {text['reverb_time']})")
     if report["advisories"]:
         print("참고:", "; ".join(report["advisories"]))
     if report["failures"]:

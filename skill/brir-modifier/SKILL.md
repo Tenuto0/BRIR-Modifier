@@ -5,7 +5,11 @@ description: BRIR(바이노럴 룸 임펄스 응답, binaural room impulse respo
 
 # BRIR Modifier
 
-다채널 BRIR의 직접음은 살리고, 초기반사를 `t0+20 ms` 뒤로 옮기고, 후기 잔향을 새로 합성한다. `t0`는 채널별 직접음 도착 시각이다. 아래 명령은 모두 이 스킬 폴더에서 실행한다.
+다채널 BRIR의 직접음은 살리고, 초기반사를 `t0+20 ms` 뒤로 옮기고, 후기 잔향을 새로 합성한다. `t0`는 채널별 직접음 도착 시각이다.
+
+- **직접음 저역 ILD:** `150~400 Hz` 직접음 ILD를 거리 연동 강체 구 물리 목표 ILD로 보정한다. ITD와 두 귀 에너지 합은 보존하고 귀별 이득은 `±1 dB`까지다(센터·정중면 제외).
+- **`freq_decay`(기본 1.0):** 고역 감쇠는 ISO 9613-1 순수 공기 흡수만 반영한다(표면 흡음의 주파수 특성은 넣지 않음). `0`이면 전 대역이 같다. CLI는 `--freq-decay`.
+- **공간 추정(`acoustics.py`):** Lindau 혼합 시간과 Eyring 흡음으로 구한 두 폭의 기하 평균, `1:1:0.4` 형상, `Q=2.5`. 등가 추정치이며 실측 공간이 아니다([algorithm.md](references/algorithm.md#등가-공간-추정)). 아래 명령은 모두 이 스킬 폴더에서 실행한다.
 
 **검증 범위:** 승인 기준은 9.1.4 표준 32ch 입력 하나뿐이다. **그 밖의 입력(다른 사람의 실측 BRIR 포함)과 `synthetic` 폴백은 실청 미확인**이다. 결과를 보고할 때 이 사실을 반드시 알린다.
 
@@ -68,7 +72,7 @@ python scripts/modify_brir.py <입력> <출력.wav> [--profile default|large_hal
 ```
 
 - 기존 파일은 덮어쓰지 않는다. 출력, `<출력.wav>.report.json`, `<출력.wav>.channels.txt`가 모두 없는 새 경로를 준다.
-- 기본은 `quality`, `workers`는 자동(`max(1, min(8, CPU//2))`), `trim`. 기준 9.1.4(13채널)는 `workers=8`에서 약 2분 22초(`workers=1` 약 3분 31초) 걸렸다. 프로세스 풀 오류가 나면 `--workers 1`로 실행한다.
+- 기본은 `quality`, `workers`는 자동(`max(1, min(8, CPU//2))`), `trim`. `workers`는 스레드 수다. 기준 9.1.4(13채널, `default`)의 콜드 CLI 실측은 `workers=8` 약 2.7초, `workers=1` 약 4.4초다(Windows, 16스레드 AMD CPU). PC와 입력에 따라 달라진다. 메모리 부족 등 오류가 나면 `--workers 1`로 실행한다.
 - 종료 코드: `0` 합격, `1` 오류(출력 없음), `2` 출력은 썼지만 검증 미달. 명령행 인자 오류도 `2`이며 이때는 출력이 없다.
 
 ## 5. 리포트 확인
@@ -77,7 +81,7 @@ python scripts/modify_brir.py <입력> <출력.wav> [--profile default|large_hal
 
 - [ ] `invariant`(형식·유한성·직접음 보존 등): `failures`에 `invariant:`가 있으면 **중단**하고 출력을 쓰지 않는다.
 - [ ] `target`(음향 목표): `failures`에 `target:`이 있으면 항목 이름을 그대로 **보고**한다.
-- [ ] `advisory`: `advisories`를 경고로 전달한다. 예: `tot_ild_pair_clamped`, `etc_500ms_median_broadband`, 저역 절단 문장.
+- [ ] `advisory`: `advisories`를 경고로 전달한다. 예: `low_ild_clamped`(저역 ILD를 목표까지 다 옮기지 못함), `tot_ild_pair_clamped`, `etc_500ms_median_broadband`, 저역 절단 문장.
 - [ ] `early_modes`: `synthetic` 채널이 있는지 확인한다. 폴백 여부는 `advisories`가 아니라 여기에 기록된다.
 
 ## 6. 보고

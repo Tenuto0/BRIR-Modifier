@@ -1,7 +1,7 @@
 """C단계: 범용 레이어 자동 테스트.
 
 사용: python -B tests/test_universal.py [테스트 이름 일부 ...]
-기준 파일은 1번 테스트만 읽으며, 환경 변수 BRIR_REF_INPUT이 없으면 1번은 건너뛴다.
+기준 파일은 1, 2번 테스트만 읽으며, 환경 변수 BRIR_REF_INPUT이 없으면 두 테스트는 건너뛴다.
 그 밖의 입력은 모두 여기에서 합성하고 임시 폴더에만 쓴다. 하나라도 실패하면 exit 1.
 """
 import dataclasses
@@ -22,10 +22,11 @@ sys.path.insert(0, os.path.join(builder_root, "skill", "brir-modifier", "scripts
 
 import numpy as np  # noqa: E402
 import soundfile as sf  # noqa: E402
-from scipy.signal import lfilter  # noqa: E402
+from scipy.signal import butter, lfilter, sosfiltfilt  # noqa: E402
+from scipy.special import eval_legendre, spherical_jn, spherical_yn  # noqa: E402
 
 import modify_brir  # noqa: E402
-from brir_modifier import core, early_fallback, layouts, profiles, verify  # noqa: E402
+from brir_modifier import acoustics, core, early_fallback, layouts, profiles, verify  # noqa: E402
 from brir_modifier import io as brir_io  # noqa: E402
 
 FS = 48000
@@ -154,6 +155,23 @@ def test_ref_early_classify():
     check(not wrong, f"초기반사 판정이 다름: {wrong}")
     check(prep["meta"].is_exact_canonical, "is_exact_canonical이 거짓")
     check(prep["violations"] == [], f"트랙 뒤바뀜 오검출: {prep['violations']}")
+
+
+def test_ref_profiles():
+    ref_input = os.environ.get("BRIR_REF_INPUT")
+    if not ref_input:
+        raise SkipTest("BRIR_REF_INPUT 미설정으로 건너뜀")
+    failed = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in profiles.profile_ids():
+            cfg = modify_brir.build_config(profile=name, workers=core.recommended_workers())
+            report, result = modify_brir.shape_file(ref_input, os.path.join(tmp, f"{name}.wav"), config=cfg,
+                                                    progress=log)
+            if name == "default":
+                check(result.low_repr_mode == "reference_fixed", f"low_repr_mode: {result.low_repr_mode}")
+            if report["failures"]:
+                failed[name] = report["failures"]
+    check(not failed, f"프로필 검증 미달: {failed}")
 
 
 def test_short_t0():
@@ -716,10 +734,152 @@ def test_large_hall_workers():
     check("buildup" in verification["checks"]["target"], "buildup 검사가 없음")
 
 
-TESTS = [test_ref_early_classify, test_short_t0, test_resample_roundtrip, test_layouts,
+def exact_sphere_ild(az, el, r, a=0.0875, c=343.0, orders=40):
+    """scipy.special의 구면 Bessel 함수로 다시 계산한 Duda & Martens 150~400Hz 동측 ILD(dB)."""
+    f = np.linspace(150.0, 400.0, 51)
+    k = 2.0 * np.pi * f / c
+    m = np.arange(orders)[:, None]
+    h_r = spherical_jn(m, k * r) + 1j * spherical_yn(m, k * r)
+    dh_a = spherical_jn(m, k * a, derivative=True) + 1j * spherical_yn(m, k * a, derivative=True)
+
+    def power(mu):
+        series = np.sum((2 * m + 1) * eval_legendre(m, mu) * h_r / dh_a, axis=0)
+        return np.sum(np.abs(series / k) ** 2)
+
+    mu = np.cos(np.radians(el)) * np.sin(np.radians(abs(az)))
+    return 10 * np.log10(power(mu) / power(-mu))
+
+
+def test_acoustics_and_rigid_sphere():
+    base = acoustics.estimate_room(core.ShapeConfig())
+    for key in ("early_db", "late_db"):
+        rooms = [acoustics.estimate_room(core.ShapeConfig(**{key: v})) for v in (-12.0, -8.0, -5.0, -2.0)]
+        for room in rooms:
+            check(room["volume_m3"] - base["volume_m3"] == 0.0 and room["dc_m"] - base["dc_m"] == 0.0,
+                  f"{key}가 volume_m3/dc_m을 바꿈")
+        for name in ("r_over_dc", "distance_m"):
+            values = [room[name] for room in rooms]
+            check(all(b > a for a, b in zip(values, values[1:])), f"{key}: {name}가 단조 증가하지 않음 {values}")
+
+    for r in (0.85, base["distance_m"], 5.0):
+        ild = acoustics.rigid_sphere_ild_150_400
+        fl = ild(-30.0, 0.0, r)
+        check(fl > 0 and abs(fl - ild(-45.0, 45.0, r)) < 1e-9, f"r={r}: FL과 TFL이 다름")
+        check(fl == ild(30.0, 0.0, r), f"r={r}: 좌우 대칭이 아님")
+        check(ild(0.0, 0.0, r) == 0.0 and ild(180.0, 0.0, r) == 0.0, f"r={r}: 정중면 ILD가 0이 아님")
+        for az, el in ((-30.0, 0.0), (90.0, 0.0), (-135.0, 0.0), (-45.0, 45.0)):
+            got, want = ild(az, el, r), exact_sphere_ild(az, el, r)
+            check(abs(got - want) <= 1e-5, f"r={r} az={az} el={el}: {got} != 정확 해 {want}")
+
+
+def test_freq_decay_physics():
+    prep, result = base_51()
+    cfg = result.config
+    check(cfg.freq_decay == 1.0, "기준 설정의 freq_decay가 1이 아님")
+    measured = {}
+    for f in (4000, 8000, 16000):
+        sos = butter(4, [f * 2 ** (-1 / 12), f * 2 ** (1 / 12)], "bandpass", fs=FS, output="sos")
+        power = 0.0
+        for c in result.plan.active:
+            a = result.t0s[c] + core.ms(250)
+            y = sosfiltfilt(sos, result.plan.pair(result.out_f64, c), axis=0)[a:a + core.ms(1400)]
+            power = power + np.sum(y ** 2, axis=1)
+        edc = np.cumsum(power[::-1])[::-1]
+        edc = 10 * np.log10(edc / edc[0])
+        index = np.nonzero((edc <= -5.0) & (edc >= -25.0))[0]
+        got = -60.0 / np.polyfit(index / FS, edc[index], 1)[0]
+        want = acoustics.decay_time_at(f, cfg.decay_t, 1.0)
+        measured[f] = (round(float(got), 3), round(want, 3), round(float(got / want - 1) * 100, 1))
+    print(f"    감쇠 시간 {{Hz: (실측 s, 이론 s, 오차 %)}}: {measured}")
+    check(all(abs(v[2]) <= 5.0 for v in measured.values()), f"협대역 감쇠 시간 오차 5% 초과: {measured}")
+
+    t = np.arange(0.0, 1.5, 0.001)
+    for f in (4000 * np.sqrt(2), 8000 * np.sqrt(2)):
+        amp = core._decay_masks(np.array([f]))[:, 0] @ core._band_amplitudes(t, cfg)
+        theory = core.envelope_db_for(t, cfg, acoustics.decay_time_at(f, cfg.decay_t, 1.0))
+        use = theory >= -30.0
+        error = float(np.abs(20 * np.log10(amp[use]) - theory[use]).max())
+        print(f"    크로스오버 {f:.0f} Hz 최대 오차 {error:.2f} dB")
+        check(error <= 2.0, f"{f:.0f} Hz 감쇠 곡선 오차 {error:.2f} dB")
+
+    flat = dataclasses.replace(cfg, freq_decay=0.0)
+    check(core.build_freq_decay_tables(None, flat, {}) == (None, None), "freq_decay=0인데 oct_rho/r_eq가 있음")
+    hz = np.array([250.0, 1000.0, 4000.0, 8000.0, 16000.0])
+    check(np.all(acoustics.decay_time_at(hz, flat.decay_t, 0.0) == flat.decay_t), "freq_decay=0 감쇠 시간이 다름")
+    es = core._band_amplitudes(t, flat)
+    check(np.array_equal(es, np.broadcast_to(es[0], es.shape)), "freq_decay=0 대역 포락선이 다름")
+    check(run_prepared(prep, dataclasses.replace(cfg, freq_decay=0.0)).oct_rho is None, "결과에 oct_rho가 있음")
+
+
+def ild_brir(layout, ild_db, mode60=0.0):
+    """광대역 직접음만 있고 동측/반대측 에너지 비가 ild_db인 BRIR."""
+    x = make_brir(layout, mode60=mode60)
+    base = make_brir(layout)
+    x -= base
+    t0, itd = int(round(0.010 * FS)), 12
+    for sp in layout.speakers:
+        ipsi, contra = (sp.left_idx, sp.right_idx) if sp.az_deg < 0 else (sp.right_idx, sp.left_idx)
+        x[t0, ipsi] += 1.0
+        x[t0 + itd, contra] += 10 ** (-ild_db / 20)
+    return x
+
+
+def test_low_ild_edges():
+    layout = layouts.BUILTIN_LAYOUTS["stereo-4ch"]
+    # 60Hz 0.02는 잘린 직접음 창에서 150~400Hz로 새는 에너지를 FIR이 바꾸지 못해 4회 안에 수렴하지 않는다(무보정)
+    for ild_db, mode60 in ((0.0, 0.0), (-3.0, 0.0), (6.0, 0.0), (6.0, 0.005), (6.0, 0.02)):
+        result = run_prepared(prepare_core(ild_brir(layout, ild_db, mode60), FS, layout))
+        verification = verify.verify(result)
+        fallback = mode60 == 0.02
+        for c in result.plan.active:
+            info, keys = result.low_ild_info[c], verification["channels"][c]["pass"]
+            label = f"ILD {ild_db:+.0f} dB, 60Hz {mode60}, {c}: {info}"
+            left = result.plan.az[c] < 0
+            sign = 1 if left else -1
+            check(info["eligible"] and info["target_db"] * sign > 0, f"목표 부호 {label}")
+            if not mode60:
+                check(abs(info["ild_before_db"] * sign - ild_db) <= 0.2, f"입력 ILD가 다름 {label}")
+            check(info["converged"] != fallback and info["applied"] != fallback, f"수렴 상태 {label}")
+            check(info["clamped"] == (ild_db != 0.0 and not fallback), f"클램핑 {label}")
+            gains = (info["gain_l_db"], info["gain_r_db"])
+            check(max(map(abs, gains)) <= core.ILD_MAX_DB, f"이득 상한 {label}")
+            if fallback:
+                check(gains == (0.0, 0.0) and info["ild_after_db"] == info["ild_before_db"]
+                      and info["reason"] == "미수렴", f"무보정 복귀 {label}")
+            want = info["ild_before_db"] + info["alpha"] * (info["target_db"] - info["ild_before_db"])
+            check(abs(info["ild_after_db"] - want) <= 0.1, f"도달 값 {label}")
+            for key in ("ild_itd", "ild_sum_energy", "ild_response", "gated_low"):
+                check(keys[key], f"{key} 실패 {label}")
+            reached = not info["clamped"] and info["converged"]
+            check(("low_ild_target" in keys) == reached and keys.get("low_ild_target", True), f"low_ild_target {label}")
+        check(verification["checks"]["advisory"].get("low_ild_clamped") == (False if ild_db != 0.0 else None),
+              f"{ild_db}/{mode60}: low_ild_clamped advisory")
+        check(not any("low_ild_clamped" in f for f in verification["failures"]), "advisory가 failures에 들어감")
+
+    pair = ild_brir(layout, 6.0)[:, :2]
+    pair = np.concatenate([pair, np.zeros((core.N - len(pair), 2))])
+    for az, is_center in ((0.0, False), (180.0, False), (-30.0, True)):
+        info, gains = core.correct_low_ild(pair, int(round(0.010 * FS)), az, 0.0, is_center, 2.75)
+        check(not info["eligible"] and not info["applied"] and not np.any(gains), f"제외 조건 az={az}: {info}")
+
+
+def test_freq_decay_corners():
+    prep = base_51()[0]
+    for plateau_ms, decay_t in ((80.0, 1.5), (350.0, 0.35)):
+        failures = {}
+        for freq_decay in (0.0, 1.0):
+            cfg = dataclasses.replace(quick_config(), plateau_ms=plateau_ms, decay_t=decay_t, freq_decay=freq_decay)
+            failures[freq_decay] = verify.verify(run_prepared(prep, cfg))["failures"]
+        print(f"    plateau {plateau_ms} / T {decay_t}: 0.0 {failures[0.0]}, 1.0 {failures[1.0]}")
+        new = set(failures[1.0]) - set(failures[0.0])
+        check(new == set(), f"plateau {plateau_ms} / T {decay_t}: freq_decay의 새 실패 {sorted(new)}")
+
+
+TESTS = [test_ref_early_classify, test_ref_profiles, test_short_t0, test_resample_roundtrip, test_layouts,
          test_synthetic_fallback, test_truncated_300ms, test_long_60hz_mode, test_lfe_modes,
          test_workers_determinism, test_param_extremes_and_guards, test_window_corners, test_profiles_and_legacy,
-         test_large_hall_workers, test_impulcifer_outputs]
+         test_large_hall_workers, test_impulcifer_outputs, test_acoustics_and_rigid_sphere,
+         test_freq_decay_physics, test_low_ild_edges, test_freq_decay_corners]
 
 
 def main():

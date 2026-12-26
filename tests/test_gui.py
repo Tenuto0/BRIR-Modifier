@@ -28,7 +28,7 @@ import numpy as np  # noqa: E402
 from gui import jobs as gui_jobs  # noqa: E402
 from gui.server import create_server  # noqa: E402
 from gui.update import RELEASES_URL, UpdateChecker, parse_version  # noqa: E402
-from brir_modifier import __version__, core, layouts  # noqa: E402
+from brir_modifier import __version__, acoustics, core, layouts, profiles  # noqa: E402
 from test_universal import LAYOUT_51, check, make_brir, write_wav  # noqa: E402
 
 QUICK = {"seed_pool": 4, "early_ap_seed_pool": 3, "early_control_count": 20, "workers": 1}
@@ -51,6 +51,16 @@ with open(args[0], encoding="utf-8") as fh:
 out, report = args[1], args[args.index("--report") + 1]
 if mode == "exit1":
     print("오류: 모사한 실패", file=sys.stderr)
+    sys.exit(1)
+if mode == "hang":  # 취소 시험: 하위 프로세스를 만들고 임시 출력을 반쯤 쓴 채 멈춘다
+    import subprocess
+    import time
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    with open(out, "wb") as fh:
+        fh.write(b"partial")
+    print(f"child_pid={child.pid}", flush=True)
+    time.sleep(600)
     sys.exit(1)
 if mode == "usage_error":
     print("usage: fake: error: unrecognized arguments", file=sys.stderr)
@@ -371,6 +381,17 @@ def test_config_defaults_and_preservation():
         check(got == dict(default, **hidden), f"숨은 필드가 보존되지 않음: {got}")
 
 
+ROOM_KEYS = ("width_m", "depth_m", "height_m", "volume_m3", "distance_m", "dc_m", "r_over_dc", "dc_label", "drr_db",
+             "t30_eff_s", "alpha_bar", "ceiling_itdg_ms", "decay_by_hz", "q_assumed", "aspect_ratio")
+
+
+def check_room_metrics(room):
+    check(set(ROOM_KEYS) <= set(room), f"room_metrics 키가 빠짐: {set(ROOM_KEYS) - set(room)}")
+    numbers = [room[k] for k in ROOM_KEYS if k not in ("dc_label", "aspect_ratio", "decay_by_hz")]
+    numbers += [room["decay_by_hz"][f] for f in ("1000", "4000", "8000", "16000")]
+    check(all(isinstance(v, (int, float)) and np.isfinite(v) for v in numbers), f"room_metrics 값: {room}")
+
+
 def test_preview_matches_core():
     def expected(power):
         return 10 * np.log10(np.maximum(power / 1000.0, 1e-12))
@@ -401,6 +422,12 @@ def test_preview_matches_core():
                 check(got.shape == want.shape, f"{key} 길이가 다름")
                 error = float(np.abs(got - want).max())
                 check(error < 1e-4, f"{key} 최대 오차 {error} dB ({values})")
+            check_room_metrics(reply["room_metrics"])
+            hf = np.asarray(reply["hf_8k_db"], dtype=float)
+            check(hf.shape == t.shape and np.isfinite(hf).all(), "hf_8k_db 길이 또는 값이 다름")
+        reply = client.post("/api/preview", {"config": {"freq_decay": 0.0}})
+        check(reply["hf_8k_db"] is None, "freq_decay=0인데 hf_8k_db가 있음")
+        check_room_metrics(reply["room_metrics"])
     print(f"    미리보기 왕복: 첫 요청 {timings[0]:.1f} ms, 기본값 캐시 후 {timings[1]:.1f} ms, "
           f"다른 설정 {timings[2]:.1f} ms")
 
@@ -462,27 +489,29 @@ def test_exclusive_copy_no_overwrite():
 
 
 def test_cancel_workers2_cleanup():
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, fake_cli(tmp):
         systmp, src, out = (os.path.join(tmp, n) for n in ("systmp", "in.wav", "out.wav"))
         os.mkdir(systmp)
-        write_wav(src, make_brir(LAYOUT_51, rev_db=-3.0))
+        write_text(src, "hang")
         config = dict(QUICK, workers=2)
         with redirected_temp(systmp), running_server() as (server, client):
-            inspect_id = inspect(client, src, config, "5.1-12ch")
-            client.post("/api/run", run_body(src, out, inspect_id, config, "5.1-12ch"))
+            inspect_id = inspect(client, src, config)
+            client.post("/api/run", run_body(src, out, inspect_id, config))
             proc = wait_for(lambda: server.jobs._proc, 30, "자식 시작")
 
-            def workers_ready():
+            def child_ready():
                 state = client.get("/api/state")
                 check(state["status"] == "running", f"취소 전에 끝남: {state['status']} {state['error']}")
-                if not any("시드 " in line for line in state["logs"]):
+                found = re.search(r"child_pid=(\d+)", "\n".join(state["logs"]))
+                if not found:
                     return None
                 table = process_table()
                 children = descendants(table, proc.pid)
-                workers = [p for p in children if os.name != "nt" or "multiprocessing" in table[p][1]]
-                return {p: table[p][1] for p in children | {proc.pid} if p in table} if len(workers) >= 2 else None
+                if int(found.group(1)) not in children:
+                    return None
+                return {p: table[p][1] for p in children | {proc.pid} if p in table}
 
-            tracked = wait_for(workers_ready, 300, "워커 2개와 시드 로그", 0.3)
+            tracked = wait_for(child_ready, 60, "하위 프로세스", 0.3)
             client.post("/api/cancel", {})
             state = wait_run(client, 60)
             check(state["status"] == "cancelled", f"{state['status']} {state['error']}")
@@ -492,15 +521,14 @@ def test_cancel_workers2_cleanup():
                 table = process_table()
                 return sorted(
                     p for p, (_, cmd) in table.items()
-                    if tracked.get(p) == cmd or f"parent_pid={proc.pid}," in cmd
-                    or ("modify_brir.py" in cmd and tmp in cmd))
+                    if tracked.get(p) == cmd or ("fake_cli.py" in cmd and tmp in cmd))
 
             deadline = time.monotonic() + 30
             while (alive := survivors()) and time.monotonic() < deadline:
                 time.sleep(0.5)
             check(not alive, f"남은 프로세스: {alive}")
             check(not leftovers(out), f"취소 후 파일이 남음: {leftovers(out)}")
-            check(sorted(os.listdir(tmp)) == ["in.wav", "systmp"], f"출력 폴더: {os.listdir(tmp)}")
+            check(sorted(os.listdir(tmp)) == ["fake_cli.py", "in.wav", "systmp"], f"출력 폴더: {os.listdir(tmp)}")
             stale = [n for n in os.listdir(systmp) if n.startswith("brir-gui-")]
             check(not stale, f"임시 폴더가 남음: {stale}")
 
@@ -517,6 +545,9 @@ def test_gui_cli_sha256_match():
         check(done.returncode in (0, 2), f"CLI 실패 {done.returncode}: {done.stderr.decode('utf-8', 'replace')}")
 
         with running_server() as (_, client):
+            preview = client.post("/api/preview", {"config": QUICK})
+            check(preview["is_default_profile"] is True, "기본 설정 미리보기가 기본 프로필이 아님")
+            check_room_metrics(preview["room_metrics"])
             old_id = inspect(client, src, QUICK, "5.1-12ch")
             current_id = inspect(client, src, QUICK, "5.1-12ch")
             body = run_body(src, gui_out, current_id, QUICK, "5.1-12ch")
@@ -536,6 +567,12 @@ def test_gui_cli_sha256_match():
         check(state["status"] == "done", f"{state['status']} {state['error']}")
         check(state["result"]["exit_code"] == done.returncode,
               f"종료 코드 GUI {state['result']['exit_code']} / CLI {done.returncode}")
+
+        with open(gui_out + ".report.json", encoding="utf-8") as fh:
+            room = json.load(fh)["room_metrics"]
+        check_room_metrics(room)
+        check(all(room[k] == preview["room_metrics"][k] for k in ("volume_m3", "dc_m", "width_m", "height_m")),
+              "리포트와 미리보기의 등가 공간이 다름")
 
         cli, gui = read_bytes(cli_out), read_bytes(gui_out)
         sha = lambda data: hashlib.sha256(data).hexdigest()
@@ -581,6 +618,11 @@ def test_profiles():
             check("summary" not in profile, f"{profile['id']}: summary가 남아 있음")
             check(set(profile["config"]) == keys and keys <= set(boot["defaults"]), f"{profile['id']}: 필드가 다름")
         check(all(boot["defaults"][k] == v for k, v in found[0]["config"].items()), "default 프로필이 기본값과 다름")
+        check(found == json.loads(json.dumps(profiles.list_profiles())), "카드가 profiles.list_profiles()와 다름")
+        for profile in found:
+            room = client.post("/api/preview", {"config": profile["config"]})["room_metrics"]
+            text = acoustics.format_room_summary(room)
+            check(all(profile[k] == v for k, v in text.items()), f"{profile['id']}: 카드 문구 {text}")
 
         reply = client.post("/api/preview", {"config": found[1]["config"]})
         got = reply["normalized_config"]

@@ -91,10 +91,39 @@ def write_json(path, data):
         json.dump(data, fh)
 
 
+def _file_stamp(path):
+    """(mtime_ns, size). 없거나 읽을 수 없으면 None."""
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return [info.st_mtime_ns, info.st_size]
+
+
+def _input_stamps(input_path, layout_arg):
+    """입력과 진단에 쓰이는 사이드카, 레이아웃 JSON의 변경 여부를 나타내는 값."""
+    extras = []
+    if os.path.isdir(input_path):
+        try:
+            names = sorted(n for n in os.listdir(input_path) if n.lower().endswith(".wav"))
+        except OSError:
+            names = []
+        stamps = [[n, _file_stamp(os.path.join(input_path, n))] for n in names]
+        extras.append(os.path.join(input_path, "channels.txt"))
+    else:
+        stamps = _file_stamp(input_path)
+        sidecar = layouts.find_sidecar(input_path)
+        if sidecar:
+            extras.append(sidecar)
+    if layout_arg != "auto" and layout_arg not in layouts.BUILTIN_LAYOUTS:
+        extras.append(layout_arg)
+    return [stamps, [[path, _file_stamp(path)] for path in extras if os.path.isfile(path)]]
+
+
 def make_inspect_key(input_path, layout_arg, early_mode, cfg):
-    """진단 결과(초기반사 판정)에 영향을 주는 값만 담는다."""
+    """진단 결과(초기반사 판정)에 영향을 주는 값과 입력 파일의 변경 시각, 크기를 담는다."""
     blob = json.dumps([os.path.normcase(input_path), layout_arg, early_mode, cfg.early_db, cfg.itdg_ms,
-                       cfg.early_end_ms, cfg.buildup_end_ms])
+                       cfg.early_end_ms, cfg.buildup_end_ms, _input_stamps(input_path, layout_arg)])
     return hashlib.sha256(blob.encode("utf-8", "surrogatepass")).hexdigest()
 
 
@@ -193,7 +222,8 @@ def summarize(report):
         "verdict": verdict, "failed": failed,
         "gain_db": report.get("recommended_gain", {}).get("raw_convolver_gain_db"),
         "synthetic_channels": [c for c, m in report.get("early_modes", {}).items() if m == "synthetic"],
-        "notes": report.get("advisories", []),
+        # advisories에는 미달 advisory 항목 이름도 들어 있어 failed와 겹친다
+        "notes": [n for n in report.get("advisories", []) if n not in failed["advisory"]],
     }
 
 

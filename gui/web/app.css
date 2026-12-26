@@ -242,6 +242,13 @@ h2 { margin: 24px 0 6px; font-size: 14px; font-weight: 600; color: var(--ink); }
 .profile-spec { display: grid; grid-template-columns: 60px minmax(0, 1fr); column-gap: 8px; font-size: 12px; }
 .profile-spec span:first-child { color: var(--faint); white-space: nowrap; }
 
+/* 공간 추정 */
+.room-metrics { display: grid; flex: none; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 0 0 12px; }
+.room-metrics div { min-width: 0; padding: 8px 14px; border: 1px solid var(--divider); border-radius: 6px; }
+.room-metrics dt { font-size: 12px; color: var(--faint); }
+.room-metrics dd { overflow: hidden; font-size: 15px; font-weight: 600; color: var(--ink); text-overflow: ellipsis; white-space: nowrap; }
+.room-metrics dd.sub { min-height: 17px; font-size: 12px; font-weight: 400; color: var(--dim); }
+
 /* 그래프 */
 .graph {
   display: flex; flex: 1 1 0; flex-direction: column; min-height: 260px; overflow: hidden;
@@ -252,6 +259,7 @@ h2 { margin: 24px 0 6px; font-size: 14px; font-weight: 600; color: var(--ink); }
 .key::before { content: ""; width: 12px; border-top: 2px solid var(--accent); }
 .key.default::before { border-top: 1px solid var(--faint); }
 .key.low::before { border-top: 1.5px dashed var(--ink-soft); }
+.key.hf::before { border-top: 2px dotted var(--accent); }
 .plot { position: relative; flex: 1; min-height: 0; }
 #graph { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
 #graph text { font-size: 11.5px; fill: var(--faint); }
@@ -265,6 +273,7 @@ h2 { margin: 24px 0 6px; font-size: 14px; font-weight: 600; color: var(--ink); }
 #graph .curve { fill: none; stroke-linejoin: round; }
 #graph .curve.default { stroke: var(--faint); }
 #graph .curve.low { stroke: var(--ink-soft); stroke-dasharray: 5 4; }
+#graph .curve.hf { stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 1.5 3; }
 #graph .curve.current { stroke: var(--accent); stroke-width: 1.6; }
 #graph .cursor { stroke: var(--ink); opacity: .35; }
 #graph .readout rect { fill: var(--raised); stroke: var(--line-hover); }
@@ -339,6 +348,7 @@ h2 { margin: 24px 0 6px; font-size: 14px; font-weight: 600; color: var(--ink); }
   .notice { padding: 6px 16px; }
   .controls { grid-template-columns: 1fr; }
   .profiles { grid-template-columns: minmax(0, 1fr); }
+  .room-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .options .select + label { margin-left: 0; }
   .transport { grid-template-columns: auto minmax(0, 1fr); row-gap: 10px; padding: 12px 16px; }
   .run { margin-left: 0; }
@@ -347,7 +357,7 @@ h2 { margin: 24px 0 6px; font-size: 14px; font-weight: 600; color: var(--ink); }
 }
 @media (max-width: 480px) {
   .bar .field { flex-basis: 100%; }
-  .key.default, .key.low { display: none; }
+  .key.default, .key.low, .key.hf { display: none; }
   .stages li { font-size: 0; }
 }
 @media (prefers-reduced-motion: reduce) {

@@ -9,11 +9,13 @@ import dataclasses
 import math
 
 import numpy as np
+from scipy import fft as sfft
 from scipy.ndimage import uniform_filter1d
-from scipy.signal import butter, fftconvolve, hilbert, sosfilt, sosfiltfilt
+from scipy.signal import butter, hilbert, sosfilt
 
 from . import core
-from .core import FS, N, db, lin, ms
+from .core import FS, N, db, ms
+from .dsp import Pool, _sosfilt, fast_sosfiltfilt
 
 K_SOS = np.array([
     [1.53512485958697, -2.69169618940638, 1.19839281085285, 1.0, -1.69065929318241, 0.73248077421585],
@@ -23,6 +25,9 @@ K_SOS = np.array([
 BASE_THRESHOLDS = {"drr": 1.2, "c50": 5.5, "c80": 6.2, "c80_4k": 5.0, "direct_over_5_50": 4.0,
                    "phantom_drr": -1.5, "phantom_c50": 4.0, "phantom_c80": 4.8}
 SYNTHETIC_NA = ("early_ap_lti_ild", "early_ap_lti_ic", "early_ic_preserve", "early_ild_preserve")
+CONTROL_CHUNKS = (8, 16, 32, 64, 80)  # 대조군 지연 평가 단위(점진 확대)
+MEASURE_NFFT = 1 << 16  # 초기반사 리플/ILD 판정의 해상도. 셰이핑이 쓰는 FFT 크기와 별개다
+HP200 = butter(4, 200, "high", fs=FS, output="sos")
 
 
 def _theory(trans):
@@ -48,28 +53,35 @@ def thresholds(cfg, trans):
     return out
 
 
-def early_checks(plan, cfg, c, rendered, dry, orig, t0, win):
-    """최종 초기반사의 자기상관, dry와의 상호상관, 올패스 전후 IC/ILD."""
+def early_checks(plan, cfg, c, rendered, dry, t0, win):
+    """최종 초기반사의 자기상관, dry와의 상호상관, 올패스 전후 IC/ILD.
+
+    대조군은 CONTROL_CHUNKS 크기로 나눠 만들고, 두 값이 모두 지금까지의 최댓값 이하가 되면 멈춘다(판정은 전체를 본 것과 같다).
+    control_max는 평가한 controls_evaluated개의 최댓값이다.
+    """
     final, noap, info = rendered["early_final"], rendered["noap_final"], rendered["info"]["early"]
-    controls = core.early_controls(final, t0, plan.seed_id[c], cfg.base_seed, cfg.early_control_count, win)
-    dry_f = core.bp(dry, "xc")
+    dry_f = core.bp(dry[:t0 + ms(60)], "xc")
+    ac = core.early_autocorr_max(final, t0)
+    xc = core.early_xcorr_max(dry_f, final, t0, win)
+    basis = core.early_control_basis(final, t0, win)
+    ac_max, xc_max, seen = -math.inf, -math.inf, 0
+    for k, seen in core.chunk_spans(CONTROL_CHUNKS, cfg.early_control_count):
+        controls = core.early_controls(basis, plan.seed_id[c], cfg.base_seed, k, seen, win)
+        ac_max = max(ac_max, float(np.max(core.early_autocorr_batch(controls))))
+        xc_max = max(xc_max, float(np.max(core.early_xcorr_batch(dry_f, controls, t0, win))))
+        if ac <= ac_max and xc <= xc_max:
+            break
     win_sl = slice(t0 + ms(win.a), t0 + ms(win.mask_end))
-    src_end = 45.0 + (win.mask_end - 60.0) - (win.a - 20.0)  # 원본 비교 구간은 초기 창과 같은 길이
-    src = slice(t0 + ms(5), t0 + ms(src_end))
     ic_final = core.broad_ic(core.bp(final, "mid")[win_sl])
-    ild_f = core.third_ild(final[win_sl], core.ILD_EARLY_C)
-    diff_noap = ild_f - core.third_ild(noap[win_sl], core.ILD_EARLY_C)
-    diff_orig = ild_f - core.third_ild(orig[src], core.ILD_EARLY_C)
+    ild_f = core.third_ild(final[win_sl], core.ILD_EARLY_C, MEASURE_NFFT)
+    diff_noap = ild_f - core.third_ild(noap[win_sl], core.ILD_EARLY_C, MEASURE_NFFT)
     return {
         "lti_ild_max_db": info["lti_ild_max_db"], "lti_ic_diff": info["lti_ic_diff"],
-        "autocorr": core.early_autocorr_max(final, t0),
-        "autocorr_control_max": max(core.early_autocorr_max(s, t0, True) for s in controls),
-        "xcorr_15ms": core.early_xcorr_max(dry_f, final, t0, win),
-        "xcorr_15ms_control_max": max(core.early_xcorr_max(dry_f, s, t0, win, True) for s in controls),
+        "autocorr": ac, "autocorr_control_max": ac_max,
+        "xcorr_15ms": xc, "xcorr_15ms_control_max": xc_max, "controls_evaluated": seen,
         "ic_change_vs_no_ap": float(abs(ic_final - core.broad_ic(core.bp(noap, "mid")[win_sl]))),
         "ild_rms_change_vs_no_ap_500_8k_db": float(np.sqrt(np.mean(diff_noap ** 2))),
         "ild_max_change_vs_no_ap_500_8k_db": float(np.abs(diff_noap).max()),
-        "ild_rms_change_vs_original_500_8k_db": float(np.sqrt(np.mean(diff_orig ** 2))),
     }
 
 
@@ -80,30 +92,46 @@ def _channel(result, y, c, th):
     win = cfg.window
     r, az = result.rendered[c], plan.az[c]
     xi, yi = plan.pair(x, c), plan.pair(y, c)
-    exp = core.to32(result.dry[c] * core.FADE)
-    head = t0 + ms(5)
+    mid = core.bp(yi, "mid")  # 지표, 플래토, 밀도, 전이, 총 ILD가 함께 쓴다
+    head, end = t0 + ms(5), t0 + ms(win.a)  # 직접음 보존 판정은 초기반사 시작 전까지만 읽는다
+    exp = core.to32(result.dry[c][:end] * core.FADE[:end])
     diff = float(np.abs(yi[:head] - exp[:head]).max())
-    added = yi - exp
-    prot = db(np.sum(added[head:t0 + ms(win.a)] ** 2) / np.sum(exp[:head] ** 2))
-    m = core.metrics(yi, t0, win)
+    added = yi[:end] - exp
+    prot = db(np.sum(added[head:] ** 2) / np.sum(exp[:head] ** 2))
+    m = core.metrics(yi, t0, win, mid)
     peak = core.peak_20_50(yi, t0, result.dref[c], win)
-    ev = core.plateau_eval(yi, t0, trans["P_target"], win)
-    e0 = core.energy_20_100(xi)
-    dry_low = db(core.energy_20_100(result.dry[c]) / e0)
-    out_low = db(core.energy_20_100(yi) / e0)
-    comp = r["g_l"] * r["unit"]
-    ic_comp = core.late_ic(comp, t0)
-    e1 = r["info"]["e1"]
-    final_ripple = float(np.std(core.common_spectrum_dev(r["early_final"])))
-    ec = early_checks(plan, cfg, c, r, result.dry[c], xi, t0, win)
+    ev = core.plateau_eval(yi, t0, trans["P_target"], win, mid, oct_rho=result.oct_rho)
+    cached = result.input_stats or {}  # 입력만의 값. 출력 지표는 모두 여기서 새로 계산한다
 
-    signals = (result.dry_raw[c], result.dry_low[c], result.dry[c])
-    p_raw, p_low, p_fin = (core.band_power(core.direct_window(s, t0)) for s in signals)
-    m_raw, m_low, m_fin = (core.ear_mid(s, 0, head) for s in signals)
+    def of_input(key, compute):
+        value = cached.get(key, {}).get(c)
+        return compute(xi) if value is None else value
+
+    e0 = of_input("e20_100", core.energy_20_100)
+    S_yi = sfft.rfft(yi.astype(np.float32), core.NFFT_AN, axis=0)  # 20~100Hz 에너지와 스펙트럼이 함께 쓴다
+    dry_low = db(core.energy_20_100(result.dry[c]) / e0)
+    out_low = db(core._energy_20_100_spec(S_yi) / e0)
+    ic_comp = core.late_ic(r["unit"], t0)  # 정규화 상관이라 g_l 배율과 무관하다
+    comp_seg = None
+    if plan.has_front_pair and c in ("FL", "FR"):  # 팬텀 late_ic가 읽는 t0+100~900ms만 남긴다
+        start_ph = min(result.t0s["FL"], result.t0s["FR"])
+        comp_seg = r["g_l"] * r["unit"][start_ph + ms(100):start_ph + ms(900)]
+    ground = c in plan.ground  # K-가중 에너지는 지상 채널만 쓴다
+    e1 = r["info"]["e1"]
+    final_ripple = float(np.std(core.common_spectrum_dev(r["early_final"], MEASURE_NFFT)))
+    ec = early_checks(plan, cfg, c, r, result.dry[c], t0, win)
+
+    sources = (result.dry_raw[c], result.dry_low[c], result.dry[c])
+    signals = tuple(s[:t0 + ms(60)] for s in sources)
+    measured = {}  # 중역 보정이 없는 채널은 dry_low와 dry가 같은 객체라 한 번만 잰다
+    for source, s in zip(sources, signals):
+        if id(source) not in measured:
+            measured[id(source)] = (core.band_power(core.direct_window(s, t0)), core.ear_mid(s, 0, head))
+    (p_raw, m_raw), (p_low, m_low), (p_fin, m_fin) = (measured[id(source)] for source in sources)
     i = core.ipsi_index(az)
     gain_mid = 10 * np.log10(m_fin / m_low)
     fir = core.ild_fir_combined(result.low_gains[c], result.mid_gains[c])
-    nfft = 1 << 18
+    nfft = 1 << 14
     f_ax = np.fft.rfftfreq(nfft, 1 / FS)
     H = np.abs(20 * np.log10(np.abs(np.fft.rfft(fir, nfft, axis=0)) + 1e-30))
     itd = [abs(core.itd_us(core.direct_window(signals[2], t0), k) - core.itd_us(core.direct_window(signals[0], t0), k))
@@ -148,6 +176,9 @@ def _channel(result, y, c, th):
     }
     if plan.is_center(c):
         ok["fc_low"] = abs(out_low) <= 0.3
+    li = result.low_ild_info[c]
+    if li["eligible"] and not li["clamped"] and li["converged"]:
+        ok["low_ild_target"] = abs(db(p_low[0] / p_low[1]) - li["target_db"]) <= 0.1
     na = []
     if result.early_modes[c] == "synthetic":
         na = [k for k in SYNTHETIC_NA if ok.pop(k, None) is not None]
@@ -159,42 +190,89 @@ def _channel(result, y, c, th):
                   early_e1_final_ripple_db=final_ripple, direct_mid_ild_final_db=core.side_ild(m_fin, az),
                   direct_mid_ild_low_only_db=core.side_ild(m_low, az))
     record["pass"] = {k: bool(v) for k, v in ok.items()}
-    internal = {"ev": ev, "comp": comp, "ic_comp": ic_comp, "dens": core.density20(yi),
-                "spec_out": core.spectrum(yi), "spec_in": core.spectrum(xi), "diff": diff}
+    start = t0 + ms(40)  # 첨도 구간(t0+100ms~1.9s) 앞 60ms는 필터 여유
+    unit = r["unit"][start:int(1.9 * FS) + ms(60)]
+    late = slice(ms(60), int(1.9 * FS) - start)
+    internal = {"ev": ev, "comp_seg": comp_seg, "ic_comp": ic_comp, "dens": core.density20(yi, mid),
+                "spec_out": core._spectrum_of(S_yi), "spec_in": of_input("spectrum", core.spectrum), "diff": diff,
+                "mid": mid, "ear_out": np.sum(mid ** 2, axis=0), "ear_in": of_input("ear_mid", core.ear_mid),
+                "etc_hp": _etc_500(yi, t0, HP200), "etc_bb": _etc_500(yi, t0),
+                "k_out": _k_energy(yi) if ground else None, "k_in": _k_energy(xi) if ground else None,
+                "kurt_hi": _kurtosis(core.bp(unit, "hi")[late]).tolist(),
+                "kurt_250": _kurtosis(fast_sosfiltfilt(core.OCT_SOS[250], unit)[late]).tolist()}
     return record, record["pass"], internal
 
 
 def _etc_500(y, t0, sos=None):
-    """500ms의 10ms 창 Hilbert RMS / 직접음 피크(dB)."""
-    s = y if sos is None else sosfiltfilt(sos, y, axis=0)
-    a = np.abs(hilbert(s, axis=0))
+    """500ms의 10ms 창 Hilbert RMS / 직접음 피크(dB). t0+600ms까지만 읽는다."""
+    y = y[:t0 + ms(600)]
+    s = y if sos is None else fast_sosfiltfilt(sos, y)
+    a = np.abs(hilbert(s.astype(np.float32), N=sfft.next_fast_len(len(s)), axis=0)[:len(s)])
     peak = float(a[:t0 + ms(5)].max())
     win = slice(t0 + ms(500) - ms(5), t0 + ms(500) + ms(5))
     return db(np.mean(a[win] ** 2) / peak ** 2)
 
 
-def _burst_ok(result, y):
+def _k_energy(sig):
+    """K-가중 필터를 건 (n, 2) 신호의 에너지 합."""
+    if _sosfilt is None:
+        return np.sum(sosfilt(K_SOS, sig, axis=0) ** 2)
+    buf = np.array(sig.T, np.float64, order="C")  # 커널이 제자리에서 고치므로 반드시 복사한다
+    _sosfilt(K_SOS, buf, np.zeros((len(buf), len(K_SOS), 2)))
+    return np.sum(buf ** 2)
+
+
+def _box5(v):
+    """길이 5의 1 버스트와의 컨볼루션(누적합)."""
+    v = v.astype(np.float32, copy=False)
+    c = np.concatenate([np.zeros((1, v.shape[1]), np.float32), np.cumsum(v, axis=0)])
+    i = np.arange(len(v) + 4)
+    return c[np.minimum(i + 1, len(v))] - c[np.maximum(i - 4, 0)]
+
+
+def _burst_ok(result, y, pool):
     plan = result.plan
     rng = np.random.default_rng(result.config.base_seed)
     t = np.arange(int(0.15 * FS)) / FS
-    signals = (np.ones(5), rng.standard_normal(len(t)) * np.exp(-t / 0.035)
-               + np.sin(2 * np.pi * 190 * t) * np.exp(-t / 0.05))
+    noise = (rng.standard_normal(len(t)) * np.exp(-t / 0.035)
+             + np.sin(2 * np.pi * 190 * t) * np.exp(-t / 0.05))[:, None]
     cases = [[c] for c in plan.active] + [list(plan.active)]
     if plan.has_front_pair:
         cases.append(["FL", "FR"])
+    def noise_convolver(length):
+        """길이 length 이하의 신호에 잡음을 컨볼루션한다. 잡음 스펙트럼은 한 번만 구한다."""
+        nfft = sfft.next_fast_len(length + len(noise) - 1, True)
+        noise_spec = sfft.rfft(noise.astype(np.float32), nfft, axis=0)
+
+        def run(v):
+            spec = sfft.rfft(v.astype(np.float32), nfft, axis=0) * noise_spec
+            return sfft.irfft(spec, nfft, axis=0)[:len(v) + len(noise) - 1]
+
+        return run
+
+    long_conv = noise_convolver(core.FADE_B)
+    dry_conv = noise_convolver(max(result.t0s[c] for c in plan.active) + ms(5))  # 직접음은 짧다
+
+    def peaks(chs):
+        """조합의 (버스트 정점, 직접음 버스트 정점). 컨볼루션이 선형이라 먼저 합산하고 한 번만 건다."""
+        body = plan.pair(y, chs[0])[:core.FADE_B]  # FADE_B 뒤는 0이다
+        for c in chs[1:]:
+            body = body + plan.pair(y, c)[:core.FADE_B]
+        direct = np.zeros((max(result.t0s[c] for c in chs) + ms(5), 2))
+        for c in chs:
+            end = result.t0s[c] + ms(5)
+            direct[:end] += result.dry[c][:end]
+        out = []
+        for conv, conv_dry in ((_box5, _box5), (long_conv, dry_conv)):
+            for v in (conv(body), conv_dry(direct)):
+                out.append(float(np.maximum(v.max(), -v.min())))  # NaN은 그대로 전파된다
+        return out
+
     ok = True
-    for sig in signals:
-        for chs in cases:
-            h = sum(plan.pair(y, c) for c in chs)
-            hd = sum(result.dry[c] * (np.arange(N) < result.t0s[c] + ms(5))[:, None] for c in chs)
-            d = fftconvolve(hd, sig[:, None], axes=0)
-            full = fftconvolve(h, sig[:, None], axes=0)
-            ok &= bool(np.isfinite(full).all() and float(np.abs(full * (0.5 / np.abs(d).max())).max()) < 1.0)
+    for got in pool.map(peaks, cases):
+        for max_full, max_d in (got[:2], got[2:]):
+            ok &= bool(np.isfinite(max_full) and max_d > 0 and max_full * (0.5 / max_d) < 1.0)
     return ok
-
-
-def _k_level_db(plan, y):
-    return db(np.mean([np.sum(sosfilt(K_SOS, plan.pair(y, c), axis=0) ** 2) for c in plan.ground]))
 
 
 def _kurtosis(x):
@@ -233,14 +311,21 @@ def verify(result, progress=None):
         else:
             fc = next(s for s in layout.speakers if s.name == "FC")
             want = result.out_f64[:, [fc.left_idx, fc.right_idx]] * result.lfe_info["scale"]
-            lfe_ok = np.abs(y[:, cols] - want).max() <= 1e-6
+            lfe_ok = np.array_equal(y[:, cols], core.to32(want))
     inv["lfe_consistency"] = bool(lfe_ok)
+    mapped = {i for sp in layout.speakers for i in (sp.left_idx, sp.right_idx)}
+    unmapped = [i for i in range(layout.n_channels) if i not in mapped]
+    inv["unmapped_passthrough"] = np.array_equal(y[:, unmapped], core.to32(x[:, unmapped]))
 
     # ---- 채널별
     channels, inner = {}, {}
     for c in active:
         log(f"  검증 {c}")
-        channels[c], _, inner[c] = _channel(result, y, c, th)
+    with Pool(cfg.workers) as pool:
+        for c, (record, _, internal) in zip(active, pool.map(lambda c: _channel(result, y, c, th), active)):
+            channels[c], inner[c] = record, internal
+        log("  클릭/스네어, 게인 검증")
+        burst = _burst_ok(result, y, pool)
     inv["direct_preserved"] = all(inner[c]["diff"] <= 1e-6 for c in active)
     for key in sorted({k for c in active for k in channels[c]["pass"]}):
         tgt[key] = all(channels[c]["pass"].get(key, True) for c in active)
@@ -267,17 +352,17 @@ def verify(result, progress=None):
     tgt["ripple_hi_max"] = float(np.max([plat[c]["ripple_hi_ears"] for c in active])) <= 2.0
 
     # ---- ETC 500ms
-    hp200 = butter(4, 200, "high", fs=FS, output="sos")
-    etc_hp = float(np.median([_etc_500(plan.pair(y, c), t0s[c], hp200) for c in active]))
-    etc_bb = float(np.median([_etc_500(plan.pair(y, c), t0s[c]) for c in active]))
+    etc_hp = float(np.median([inner[c]["etc_hp"] for c in active]))
+    etc_bb = float(np.median([inner[c]["etc_bb"] for c in active]))
     (tgt if cfg.is_default_profile else adv)["etc_500ms_median_200hz"] = etc_hp <= -60.0
     adv["etc_500ms_median_broadband"] = etc_bb <= -60.0
 
     # ---- 전이(기본 40~65ms)와 빌드업
-    e = np.mean([np.mean(core.bp(plan.pair(y, c), "mid") ** 2, axis=1)[t0s[c]:t0s[c] + length] / result.D[c]
-                 for c in active], axis=0)
-    got_db = 10 * np.log10(uniform_filter1d(e, ms(5), mode="constant") + 1e-30)
-    want_db = 10 * np.log10(uniform_filter1d(trans["P_target"] / FS, ms(5), mode="constant") + 1e-30)
+    e = np.mean([np.mean(inner[c]["mid"] ** 2, axis=1)[t0s[c]:t0s[c] + length] / result.D[c] for c in active], axis=0)
+    def smooth_db(v):
+        return 10 * np.log10(np.maximum(uniform_filter1d(v, ms(5), mode="constant"), 0.0) + 1e-30)
+
+    got_db, want_db = smooth_db(e), smooth_db(trans["P_target"] / FS)
 
     def density_dev(start_ms, stop_ms):
         a, b = ms(start_ms), ms(stop_ms)
@@ -304,8 +389,7 @@ def verify(result, progress=None):
         devs = []
         for c in (left, right):
             az = plan.az[c]
-            devs.append(core.side_ild(core.ear_mid(plan.pair(y, c)), az)
-                        - core.side_ild(core.ear_mid(plan.pair(x, c)), az))
+            devs.append(core.side_ild(inner[c]["ear_out"], az) - core.side_ild(inner[c]["ear_in"], az))
         mean = float(np.mean(devs))
         if plan.role[left] == "ceiling":
             ok = mean <= 0.6 and max(devs) <= 1.0
@@ -336,13 +420,13 @@ def verify(result, progress=None):
         t0 = min(t0s["FL"], t0s["FR"])
         s = plan.pair(y, "FL") + plan.pair(y, "FR")
         sx = plan.pair(x, "FL") + plan.pair(x, "FR")
-        pm = core.metrics(s, t0, win)
-        early_ic = core.broad_ic(core.bp(s, "ic")[t0 + ms(win.a):t0 + ms(win.b)])
+        pm = core.metrics(s, t0, win, inner["FL"]["mid"] + inner["FR"]["mid"])
+        early_ic = core.broad_ic(core.bp(s[:t0 + ms(win.b) + ms(100)], "ic")[t0 + ms(win.a):t0 + ms(win.b)])
 
         def lr(v):
             return db(np.sum(v[:, 0] ** 2) / np.sum(v[:, 1] ** 2))
 
-        pic = core.late_ic(inner["FL"]["comp"] + inner["FR"]["comp"], t0)
+        pic = core.late_ic(inner["FL"]["comp_seg"] + inner["FR"]["comp_seg"], -ms(100))  # 잘라 둔 구간 기준 t0
         tgt["phantom_drr"] = pm["drr_db"] >= th["phantom_drr"]
         tgt["phantom_c50"] = pm["c50_db"] >= th["phantom_c50"]
         tgt["phantom_c80"] = pm["c80_db"] >= th["phantom_c80"]
@@ -350,19 +434,19 @@ def verify(result, progress=None):
         tgt["phantom_late_ic"] = float(np.abs(pic - tic)[core.IC_HI].max()) <= 0.15
         tgt["phantom_early_ic"] = early_ic < 0.75
 
+    # ---- 저역 ILD 목표를 이득 상한 때문에 다 채우지 못한 채널(참고)
+    if any(i["eligible"] and (i["clamped"] or not i["converged"])
+           for i in (result.low_ild_info[c] for c in active)):
+        adv["low_ild_clamped"] = False
+
     # ---- 첨도(참고), 클릭/스네어, 권장 게인
-    k_hi, k_250 = [], []
-    for c in active:
-        t0, unit = t0s[c], result.rendered[c]["unit"]
-        late = slice(t0 + ms(100), int(1.9 * FS))
-        k_hi.extend(_kurtosis(core.bp(unit, "hi")[late]).tolist())
-        k_250.extend(_kurtosis(sosfiltfilt(core.OCT_SOS[250], unit, axis=0)[late]).tolist())
+    k_hi = [v for c in active for v in inner[c]["kurt_hi"]]
+    k_250 = [v for c in active for v in inner[c]["kurt_250"]]
     adv["kurtosis_hi"] = bool(np.all(np.abs(np.array(k_hi) - 3.0) <= 0.4))
     adv["kurtosis_250_mean"] = abs(float(np.mean(k_250)) - 3.0) <= 0.4
 
-    log("  클릭/스네어, 게인 검증")
-    tgt["burst_no_clip"] = _burst_ok(result, y)
-    level_in, level_out = _k_level_db(plan, x), _k_level_db(plan, y)
+    tgt["burst_no_clip"] = burst
+    level_in, level_out = (db(np.mean([inner[c][key] for c in plan.ground])) for key in ("k_in", "k_out"))
     gain = {"raw_convolver_gain_db": level_in - level_out}
 
     checks = {name: {k: bool(v) for k, v in group.items()}
@@ -402,6 +486,7 @@ def build_report(result, verification, *, input_name, output_name, input_sha256,
         "sample_rate_in": sample_rate_in,
         "layout": result.plan.layout.describe(),
         "target_mode": result.target_mode,
+        "room_metrics": result.room_metrics,
         "early_modes": result.early_modes,
         "lfe_info": result.lfe_info,
         "norm_meta": dataclasses.asdict(norm_meta),

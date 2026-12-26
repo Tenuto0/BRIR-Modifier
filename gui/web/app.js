@@ -10,6 +10,7 @@
     { key: "low_rel_db", group: "level", name: "저역 잔향", help: "중역 대비 저역 울림", step: 0.1, digits: 1, unit: "dB" },
     { key: "plateau_ms", group: "time", name: "평탄 구간", help: "잔향이 유지되는 시간", good: [150, 250], step: 1, digits: 0, unit: "ms" },
     { key: "decay_t", group: "time", name: "감쇠 시간", help: "클수록 천천히 사라짐", good: [0.5, 1], step: 0.01, digits: 2, unit: "s" },
+    { key: "freq_decay", group: "time", name: "고역 감쇠", help: "공기 흡수 기반 고역 자연 감쇠 (0=평탄, 1=자동)", step: 0.05, digits: 2, unit: "" },
   ];
   const THEME_COLORS = { dark: "#131416", light: "#f6f7f8" };
   const STAGES = ["분석", "잔향 합성", "초기 반사", "음색 보정", "검증"];
@@ -507,7 +508,7 @@
       const id = `value-${item.key}`;
       const ratio = (value) => (value - low) / (high - low);
       const range = element("input", { type: "range", min: low, max: high, step: item.step });
-      range.setAttribute("aria-label", `${item.name} (${item.unit})`);
+      range.setAttribute("aria-label", item.unit ? `${item.name} (${item.unit})` : item.name);
       const slot = element("div", { className: "sl" }, element("i"), range);
       slot.style.setProperty("--d", ratio(app.boot.defaults[item.key]));
       if (item.good) {
@@ -647,6 +648,7 @@
       if (seq !== previewSeq) return;
       app.preview = reply;
       app.previewError = null;
+      renderRoomMetrics();
       drawGraph();
     } catch (error) {
       if (seq !== previewSeq || error.name === "AbortError") return;
@@ -655,6 +657,28 @@
     $("preview-error").hidden = !app.previewError;
     $("preview-error").textContent = app.previewError || "";
     render();
+  }
+
+  function renderRoomMetrics() {
+    const room = app.preview.room_metrics;
+    const num = (value, digits) => (value == null ? "–" : value.toFixed(digits));
+    const set = (id, value, sub, tip) => {
+      const node = $(id);
+      const [main, detail] = node.querySelectorAll("dd");
+      main.textContent = value;
+      detail.textContent = sub;
+      node.dataset.tip = tip;
+    };
+    set("kpi-room", `약 ${num(room.width_m, 0)} × ${num(room.depth_m, 0)} × ${num(room.height_m, 0)} m`, "",
+      `부피 ${num(room.volume_m3, 0)} m³ · 등가 흡음률 ᾱ ${num(room.alpha_bar, 2)} · ${room.aspect_ratio} 형상 가정`);
+    set("kpi-distance", `약 ${num(room.distance_m, 1)} m`, `임계 거리 d_c ${num(room.dc_m, 1)} m`,
+      `지향 계수 Q=${room.q_assumed} 가정 추정치 · 천장 1차 반사 예측 ITDG ${num(room.ceiling_itdg_ms, 1)} ms`);
+    set("kpi-ratio", `${num(room.r_over_dc, 2)}×`,
+      `${room.dc_label} · DRR ${room.drr_db == null ? "–" : signed(room.drr_db, 1)}`,
+      "음원 거리 / 임계 거리");
+    set("kpi-decay", room.t30_eff_s == null ? `T ${num(room.decay_by_hz["1000"], 2)} s` : `T30 ${num(room.t30_eff_s, 2)} s`,
+      "", `감쇠 시간 · ${Object.entries(room.decay_by_hz)
+        .map(([hz, value]) => `${Number(hz) / 1000} kHz ${num(value, 2)} s`).join(" / ")}`);
   }
 
   function svgNode(tag, attributes, text) {
@@ -691,6 +715,7 @@
       nodes.push(svgNode("line", { class: "grid time", x1: x(t), x2: x(t), y1: box.top, y2: box.bottom }));
       nodes.push(svgNode("text", { x: x(t), y: height - 9, "text-anchor": i === 5 ? "end" : "middle" }, `${t} ms`));
     }
+    $("key-hf").hidden = !(app.preview?.hf_8k_db && app.preview.normalized_config.freq_decay > 0);
     if (app.preview) {
       const { t_ms: t, current_db: current, default_db: base, low_t_ms: lowT, low_db: low } = app.preview;
       const path = (times, values) => times.map((time, i) =>
@@ -701,6 +726,9 @@
       }));
       for (const [name, d] of [["default", path(t, base)], ["low", path(lowT, low)], ["current", line]]) {
         nodes.push(svgNode("path", { class: `curve ${name}`, d, "clip-path": "url(#plot)" }));
+      }
+      if (app.preview.hf_8k_db) {
+        nodes.push(svgNode("path", { class: "curve hf", d: path(t, app.preview.hf_8k_db), "clip-path": "url(#plot)" }));
       }
     }
     // 곡선과 같은 설정의 창을 그린다
@@ -741,6 +769,8 @@
     const parts = [`${t.toFixed(1)} ms`];
     if (level != null && level > -100) parts.push(signed(level, 1));
     if (lowLevel != null && lowLevel > -100) parts.push(`저역 ${signed(lowLevel, 1)}`);
+    const hfLevel = app.preview.hf_8k_db ? interpolate(times, app.preview.hf_8k_db, t) : null;
+    if (hfLevel != null && hfLevel > -100) parts.push(`8 kHz ${signed(hfLevel, 1)}`);
     const text = svgNode("text", { y: box.top + 21 }, parts.join(" · "));
     const frame = svgNode("rect", { y: box.top + 5, height: 24, rx: 6 });
     cursor.replaceChildren(svgNode("line", { class: "cursor", x1: px, x2: px, y1: box.top, y2: box.bottom }),
