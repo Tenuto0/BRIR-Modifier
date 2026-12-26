@@ -31,7 +31,18 @@
 - 그 밖에는 리샘플(컨볼루션 이득 보정), `t0` 이동, 자르기 또는 0 채우기를 한다. 2.055 s를 넘는 부분은 버린다.
 - `trim`(기본): 앞에 더한 구간을 제거한다. 제거분이 직접음 대비 -60 dB를 넘으면 최대 5 ms를 남긴다.
 - `full`: `min t0 = 23.94 ms`인 코어 시간축을 유지한다.
-- 출력 길이는 입력 길이와 같지 않을 수 있고, 2.0 s 페이드아웃 뒤는 0이다.
+- 출력 길이는 입력 길이와 같지 않을 수 있고, 페이드아웃 뒤는 0이다.
+
+### IR 길이 (`IRSpec`)
+
+`core.ir_spec(cfg)`가 `decay_t`로 고른다. 위의 `N = 98646`과 2.0 s 페이드아웃은 `STANDARD` 값이다.
+
+| 이름 | 조건 | 길이(샘플) | 페이드아웃(샘플) | 원형 STFT 주기 |
+| --- | --- | --- | --- | --- |
+| `STANDARD` | `decay_t <= 1.5` | 98646 (2.055 s) | 91200 ~ 96000 (1.9 ~ 2.0 s) | 98304 |
+| `LONG` | `decay_t > 1.5` | 131072 (2.73 s) | 123626 ~ 128426 (2.58 ~ 2.68 s) | 131072 |
+
+`LONG`은 정규화한 입력 뒤를 0으로 채워 처리하며 출력도 그 길이다.
 
 ## 직접음
 
@@ -120,7 +131,7 @@ da(f)   = max(alpha(f) - alpha(1 kHz), 0)          # dB/m
 
 ### 등가 공간 추정
 
-`acoustics.estimate_room`의 계산이다. `T = decay_t`, `b = early_end_ms`.
+`acoustics.estimate_room`의 계산이다. `T = decay_t`, `b = early_end_ms`. 공간 치수(`room_*_m`)가 있으면 아래의 `W`, `D`, `H` 추정 대신 그 값을 쓰고 `alpha_bar`는 `1 - exp(-24 ln10 V / (343 S T))`다. 없으면 다음과 같다.
 
 ```text
 W_mix = 0.45 * (b - 12)          # Lindau et al. 2012: t_mp = 20*V/S + 12, V/S = W/9
@@ -133,6 +144,28 @@ r      = d_c * r/d_c
 ```
 
 `V`와 `d_c`는 `early_db`, `late_db`와 무관하다. `T30`은 직접음과 설계 목표 밀도의 역적분에서 `-5~-35 dB`를 회귀해 구한다. 모두 등가 추정치이며 실측 공간이 아니다.
+
+### 공간 설계 (`design_room`)
+
+GUI의 `/api/design-room`이 쓴다. 입력은 `W, D, H`, 거리 `r`, 잔향 `T`이며 `r`은 바닥 대각선 이하여야 한다. `0.80`, `1.10`, `5.9`는 **경험적 보정 상수**(실측 물리 상수가 아님)로, 기본 공간(19×19×7.6 m, 3.8 m, 1.0 s)에서 기본 설정을 약 0.1~0.2 dB 안으로 재현하도록 골랐다. `clamp`는 범위 제한이며 ms 값은 0.5 ms 단위로 반올림한다.
+
+```text
+V = W*D*H,  S = 2(WD + WH + DH)
+d_c   = 0.057 * sqrt(2.5 * V / T),   E_rev = (r / d_c)^2
+itdg  = clamp(0.80 * min(hypot(r, 2*max(H-1.2, 0.3)) - r, hypot(r, min(W, D)) - r) / 343 * 1000, 10, 35)
+end   = clamp(1.10 * (20*V/S + 12), max(30, itdg+20), min(90, itdg+55))
+w     = end - itdg
+build = clamp(itdg + 0.74*w, itdg+10, end-10)
+plat  = clamp(end + 20 + 0.55*max(end-25, 0), end+20, 350)
+air   = clamp(-(alpha(12.7 kHz) - alpha(4 kHz)) * 343*(itdg+end)/2000, -6, 0)    # air_start_hz = 4000
+tau_e = w - 0.5*(build - itdg)                                                   # ms
+peak  = clamp(5.8 - 10 log10(tau_e), -12, -6)
+tau_l = (plat - end)/1000 + T / (6 ln10)                                         # s
+f_e   = 5.9*(tau_e/1000) / (5.9*(tau_e/1000) + tau_l)
+early_db = 10 log10(E_rev * f_e),   late_db = 10 log10(E_rev * (1 - f_e))
+```
+
+한쪽이 범위(`early_db` -18~+6, `late_db` -20~+6)에 걸리면 남는 에너지를 다른 쪽에 싣는다. 양쪽이 모두 한계이거나 도달 거리 `d_c * sqrt(E_early + E_late)`가 `r`과 `max(0.15 m, 8 %)`보다 많이 다르면 `saturated`다.
 
 ### 레벨 정의
 
@@ -156,14 +189,16 @@ E(t0+b~)       = D * 10^(late_db/10)
 | `plateau_ms` | 100.0 | 평탄 구간의 끝 |
 | `decay_t` | 1.0 | 이후의 감쇠 시간 T(s) |
 | `freq_decay` | 1.0 | 공기 흡수 기반 고역 감쇠 (0 ~ 1) |
-| `itdg_ms` | 22.0 | 초기 지연 갭 `a` (18 ~ 25) |
-| `early_end_ms` | 60.0 | 초기 구간 끝 `b` (45 ~ 65, `b-a`는 25 ~ 40) |
+| `itdg_ms` | 22.0 | 초기 지연 갭 `a` (10 ~ 35) |
+| `early_end_ms` | 60.0 | 초기 구간 끝 `b` (30 ~ 90, `b-a`는 20 ~ 55) |
 | `buildup_end_ms` | 50.0 | 빌드업 끝. 0이면 없음, 아니면 `a+10 ~ b-10` |
 | `air_start_hz` | 4000.0 | 초기반사 공기 흡수 시작 (2000 ~ 12000) |
-| `air_max_db` | -3.0 | 16 kHz에서의 최대 감쇠 (-3 ~ 0, 0이면 없음) |
+| `air_max_db` | -3.0 | 16 kHz에서의 최대 감쇠 (-6 ~ 0, 0이면 없음) |
 | `early_peak_rel_db` | -8.0 | `early_db` 대비 초기 정점 한계 (-12 ~ -6, 이전 기본값이 아닐 때) |
 
-`plateau_ms`는 `early_end_ms + 20` 이상이어야 한다.
+| `room_width_m`, `room_depth_m`, `room_height_m` | 0.0 | 명시 공간 치수. 셋 다 0이면 추정 |
+
+그 밖의 범위: `early_db` -18 ~ +6, `late_db` -20 ~ +6, `plateau_ms` 50 ~ 350, `decay_t` 0.25 ~ 2.5. `plateau_ms`는 `early_end_ms + 20` 이상이어야 한다.
 
 ## 초기반사 창
 
@@ -197,6 +232,24 @@ DRR, C50, C80 등 표준 지표의 창은 고정이다. 빌드업이 있으면 `
 - `synthetic` 채널에는 `early_ap_lti_ild`, `early_ap_lti_ic`, `early_ic_preserve`, `early_ild_preserve`를 적용하지 않는다.
 - `advisories`에는 미달한 `advisory` 항목과 입력 처리 경고 문장이 함께 들어간다.
 
+## 확장 설정의 처리와 검증
+
+`ShapeConfig.is_extended`는 공간 치수가 하나라도 있거나, 값이 이전 범위(`core.LEGACY_CONFIG_RANGES`)를 벗어나거나, `early_end_ms - itdg_ms`가 25~40 밖이면 참이다. 참일 때만 아래를 적용하므로 기본 설정의 처리와 판정은 그대로다.
+
+처리: 저역 이득이 물리 하한에 걸리면 고정하고(`low_clamped`), 올패스 선택에서 초기반사 상호상관을 검증과 같은 조건으로 확인하며, 입력보다 잔향이 1 dB 넘게 줄면(`drr_delta_db < -1`) 중역 ILD 보정을 생략한다. 직접음 게이트와 120 Hz 재분할은 초기 창이 이르면 `itdg_ms`, `early_end_ms`에 맞춰 당긴다.
+
+| 규칙 | 내용 |
+| --- | --- |
+| R1 직접음 잔류 | 게이트 전 직접음의 중역 에너지만큼 `ch_drr`, `direct_over_5_50`, `phantom_drr`의 하한을 낮춤 |
+| R2 유효 길이 | 후기 유효 길이가 기본 설정보다 짧으면 `sqrt(비)`(1 ~ 2.2)배로 `seg_50_160`, `seg_80_250`, `seg_ratio_*`, `taper_ratio_*`, `ripple_hi_*` 허용치를 넓힘 |
+| R3 짧은 꼬리 | 500 ms의 포락선이 -60 dB 아래면 `cutoff_500ms_rel_mean`, `seg_500_plus`, `taper_ratio_mean_*`를 `advisory`로 옮김 |
+| R4 총 ILD | DRR 변화(`|drr_delta_db|`)가 1 dB를 넘으면 `tot_ild_pair`는 `advisory` |
+
+- **확산 예측 하한:** `0 < drr_delta_db <= 1`이면 확산 에너지가 더해질 때 예상되는 총 ILD 감소만큼 지상 쌍의 하한을 내린다.
+- **`low_clamped`:** 고정된 채널의 저역 비가 목표보다 +1 ~ +3 dB면 `low_ratio`에서 빼고 `advisory`의 `low_ratio_clamped`로 남긴다.
+- **스펙트럼:** `spectrum_250_8k`는 의도한 공기 흡수·고역 감쇠를 뺀 편차로 본다. `spectrum_63_200`은 63~100 Hz의 **절대 레벨** 변화로 판정한다(대역 평균 -0.5 ~ +2.5 dB, 각 대역 -1 ~ +3 dB). 125~200 Hz의 상대 편차는 `advisory`의 `spectrum_125_200`이다. 저역이 1.5 dB 넘게 얇아지면 `advisories`에 문장을 남긴다.
+- **클립:** 권장 게인이 음수면 그 게인을 적용한 레벨로 `burst_no_clip`을 판정하고, 그래야만 통과하면 "권장 게인을 적용하세요"를 남긴다.
+
 ## 게인
 
 `recommended_gain`은 지상 채널의 K-가중 에너지를 원본과 맞추는 값(dB)이다.
@@ -217,5 +270,5 @@ DRR, C50, C80 등 표준 지표의 창은 고정이다. 빌드업이 있으면 `
 ## 검증 상태
 
 - 승인 기준은 이전 기본값(`verify.LEGACY_REF_CONFIG`)이다. 승인 기준(9.1.4 표준 32ch, 13채널 실측 BRIR, 48 kHz, `min t0 = 23.94 ms`, 2.055 s): 이전 버전의 `run_core` 결과는 승인 WAV와 `np.array_equal = True`였다. 저역 꼬리 감쇠의 저역 필터 이중 적용 수정과 고속화 재설계(원형 STFT 2-window 투영, 시드 탐색, 해석적 EQ)로 **비트 일치를 보장하지 않으며, 청감 재승인이 필요하다.**
-- 합성 입력 범용 테스트 17종 통과(형식, 유한성, 리샘플 이득, 결정론성, 폴백 등).
+- 범용 테스트 22종 통과(형식, 유한성, 리샘플 이득, 결정론성, 폴백, 공간 설계와 `LONG` IR 등).
 - **기준 외 실측 BRIR과 `synthetic` 폴백의 청감은 실청 미확인.**

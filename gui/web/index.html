@@ -107,6 +107,26 @@
           <input type="file" id="config-file" accept=".json" hidden>
         </div>
       </div>
+      <div id="room-designer" role="group" aria-label="공간 설정">
+        <div class="room-row">
+          <b>공간 크기</b>
+          <label class="dim">가로 W<span class="cap"><input type="number" id="room-width" step="0.1"><span>m</span></span></label>
+          <label class="dim">세로 D<span class="cap"><input type="number" id="room-depth" step="0.1"><span>m</span></span></label>
+          <label class="dim">높이 H<span class="cap"><input type="number" id="room-height" step="0.1"><span>m</span></span></label>
+          <label class="check"><input type="checkbox" id="room-lock-ratio" checked> 비율 고정</label>
+          <span id="room-state" class="badge push" role="status">공간 연동</span>
+        </div>
+        <div class="room-sliders">
+          <div class="ctl"><label for="room-distance">음원 거리 r</label>
+            <div class="sl"><i></i><input type="range" id="room-distance-range" step="0.1" aria-label="음원 거리 r (m)"></div>
+            <span class="cap"><input type="number" id="room-distance" step="0.1"><span>m</span></span></div>
+          <div class="ctl"><label for="room-reverb">공간 잔향 T60</label>
+            <div class="sl"><i></i><input type="range" id="room-reverb-range" step="0.05" aria-label="공간 잔향 T60 (s)"></div>
+            <span class="cap"><input type="number" id="room-reverb" step="0.05"><span>s</span></span></div>
+        </div>
+        <p id="room-state-hint" class="faint" hidden>다음에 공간 설정을 바꾸면 직접 조정한 유도 값을 덮어씁니다.</p>
+        <p id="room-notes" class="room-notes" role="status" hidden></p>
+      </div>
       <dl id="room-metrics" class="room-metrics" aria-label="공간 추정">
         <div id="kpi-room" tabindex="0"><dt>등가 공간</dt><dd>–</dd><dd class="sub"></dd></div>
         <div id="kpi-distance" tabindex="0"><dt>음원 거리</dt><dd>–</dd><dd class="sub"></dd></div>
@@ -122,6 +142,7 @@
           <div class="seg push" role="group" aria-label="시간 범위">
             <button type="button" data-span="250" aria-pressed="false">250 ms</button>
             <button type="button" data-span="1000" aria-pressed="true">1 s</button>
+            <button type="button" data-span="2500" aria-pressed="false">2.5 s</button>
           </div>
         </div>
         <div class="plot"><svg id="graph" role="img" aria-label="시간에 따른 설계 목표 에너지. 직접음 대비 dB, 1 ms당"></svg></div>
@@ -131,6 +152,13 @@
         <div id="sliders-level"></div>
         <div id="sliders-time"></div>
       </div>
+      <details class="advanced-window">
+        <summary>초기 창 · 공기 흡수 세부 설정</summary>
+        <div class="controls">
+          <div id="sliders-window"></div>
+          <div id="sliders-air"></div>
+        </div>
+      </details>
       <p class="faint hint">직접음 대비 dB, 1 ms당. 슬라이더에 따로 표시한 구간은 추천 범위입니다. 두 번 누르면 기본값으로 돌아갑니다.</p>
     </section>
 

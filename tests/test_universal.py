@@ -389,14 +389,14 @@ def test_param_extremes_and_guards():
             failed.append((e, late, p, t, f"residual {tr['residual_db']}"))
     check(not failed, f"solve_transition 실패 {len(failed)}건: {failed}")
 
-    expect_error(lambda: core.ShapeConfig(itdg_ms=12.0), "itdg_ms=12")
-    expect_error(lambda: core.ShapeConfig(early_db=-1.0), "early_db 범위")
+    expect_error(lambda: core.ShapeConfig(itdg_ms=9.0), "itdg_ms=9")
+    expect_error(lambda: core.ShapeConfig(early_db=6.5), "early_db 범위")
 
     with tempfile.TemporaryDirectory() as tmp:
         config_path = os.path.join(tmp, "config.json")
         with open(config_path, "w", encoding="utf-8") as fh:
-            json.dump({"itdg_ms": 12}, fh)
-        expect_error(lambda: modify_brir.build_config(config_path), "설정 JSON의 itdg_ms=12")
+            json.dump({"itdg_ms": 9}, fh)
+        expect_error(lambda: modify_brir.build_config(config_path), "설정 JSON의 itdg_ms=9")
 
         x = make_brir(LAYOUT_51)
         columns = {"FL": (0, 1), "FR": (2, 3), "FC": (4, 5), "SL": (8, 9), "SR": (10, 11)}
@@ -682,9 +682,115 @@ def test_window_corners():
                     check(np.isfinite(er).all() and np.any(er[head:tail]), f"{label}: 초기반사가 비었거나 NaN")
                     check(not np.any(er[:head]) and not np.any(er[tail:]), f"{label}: 창 밖에 신호")
 
-    for bad in ({"early_end_ms": 62.0, "itdg_ms": 18.0}, {"buildup_end_ms": 25.0}, {"buildup_end_ms": 55.0},
+    for bad in ({"early_end_ms": 74.0, "itdg_ms": 18.0}, {"buildup_end_ms": 25.0}, {"buildup_end_ms": 55.0},
                 {"plateau_ms": 80.0, "itdg_ms": 25.0, "early_end_ms": 65.0}):
         expect_error(lambda: core.ShapeConfig(**bad), f"{bad}")
+
+
+def test_room_design_and_long_ir():
+    # 설계값 왕복: 기본 공간은 기본 설정의 초기/후기 레벨에 가깝고, 모든 결과는 유효한 설정이다
+    default = core.ShapeConfig()
+    base = acoustics.design_room(19.0, 19.0, 7.6, 3.8, 1.0)["values"]
+    check(abs(base["early_db"] - default.early_db) <= 0.2 and abs(base["late_db"] - default.late_db) <= 0.2,
+          f"기본 공간 재현: {base}")
+    for space in ((19.0, 19.0, 7.6, 3.8, 1.0), (3.0, 3.0, 2.2, 0.8, 0.25), (4.0, 5.0, 2.6, 1.5, 0.35),
+                  (30.0, 40.0, 20.0, 15.0, 2.5), (19.0, 19.0, 7.6, 0.8, 1.0)):
+        design = acoustics.design_room(*space, base_values={"low_rel_db": -9.0})
+        cfg = core.ShapeConfig(**design["values"])
+        check(cfg.low_rel_db == -9.0 and cfg.is_extended and not cfg.is_default_profile
+              and not cfg.is_legacy_default, f"{space}: 설정 판정")
+        trans = core.solve_transition(cfg.early_db, cfg.late_db, cfg)
+        check(trans["residual_db"] < 1e-8, f"{space}: 전이 풀이 실패")
+        room = acoustics.estimate_room(cfg, trans)
+        W, D, H = space[:3]
+        alpha = 1.0 - np.exp(-24.0 * np.log(10.0) * W * D * H
+                             / (343.0 * 2.0 * (W * D + W * H + D * H) * cfg.decay_t))
+        check(room["room_explicit"] and (room["width_m"], room["depth_m"], room["height_m"]) == (W, D, H)
+              and abs(room["alpha_bar"] - alpha) < 1e-12 and abs(design["alpha_bar"] - alpha) < 1e-12,
+              f"{space}: 명시 치수의 Eyring 값 {room}")
+        check(abs(room["dc_m"] - 0.057 * np.sqrt(2.5 * W * D * H / cfg.decay_t)) < 1e-12, f"{space}: dc_m")
+    check(not acoustics.estimate_room(default)["room_explicit"], "기본 설정이 명시 치수로 판정됨")
+
+    # 한쪽이 잘리면 남은 에너지를 다른 쪽에 싣고, 둘 다 잘리면 포화다
+    space = (19.0, 19.0, 7.6, 3.8, 1.0)
+    moved = acoustics.design_room(*space, early_bounds=(-18.0, -6.0))
+    check(moved["values"]["early_db"] == -6.0 and moved["values"]["late_db"] > base["late_db"]
+          and not moved["saturated"] and abs(moved["achieved_distance_m"] - 3.8) <= 0.15, f"에너지 재분배: {moved}")
+    full = acoustics.design_room(*space, early_bounds=(-18.0, -12.0), late_bounds=(-20.0, -12.0))
+    check(full["saturated"] and full["achieved_distance_m"] < 3.8 and full["notes"], f"포화: {full}")
+    expect_error(lambda: acoustics.design_room(3.0, 3.0, 2.5, 4.5, 0.5), "대각선보다 먼 거리")
+    expect_error(lambda: acoustics.design_room(19.0, 19.0, 7.6, 3.8, float("nan")), "NaN 잔향")
+    expect_error(lambda: core.ShapeConfig(room_width_m=5.0), "치수 일부만 지정")
+
+    # 확장 창의 원본 반사 배치와 100ms를 넘는 대조군 버퍼
+    t0 = 1149
+    p = np.zeros((core.N, 2))
+    p[t0:] = np.random.default_rng(5).standard_normal((core.N - t0, 2)) * np.exp(-np.arange(core.N - t0) / FS / 0.08)[:, None]
+    for a, b in ((10.0, 30.0), (10.0, 65.0), (35.0, 55.0), (35.0, 90.0)):
+        win = core.ShapeConfig(itdg_ms=a, early_end_ms=b, buildup_end_ms=0.0, plateau_ms=150.0).window
+        for ceiling in (False, True):
+            er = core.shifted_original_early(p, t0, 0, 0.55, default.base_seed, 0, ceiling, 120, win)[0]
+            head, tail = t0 + core.ms(a), t0 + core.ms(win.full_end)
+            check(np.any(er[head:tail]) and not np.any(er[:head]) and not np.any(er[tail:]), f"a={a} b={b}: 배치")
+        controls = core.early_controls(core.early_control_basis(er, t0, win), 0, default.base_seed, 0, 2, win)
+        check(controls.shape == (2, core.ms(max(100.0, b + 11.5)), 2), f"a={a} b={b}: 대조군 {controls.shape}")
+
+    # LONG IR 길이와 LONG -> STANDARD 캐시 격리
+    prep, standard = base_51()
+    long = run_prepared(prep, dataclasses.replace(quick_config(), decay_t=1.8))
+    check((long.n_out, long.fade_b) == (131072, 128426) and long.out_f64.shape == (131072, 12),
+          f"LONG 길이: {long.out_f64.shape}")
+    check(np.isfinite(long.out_f64).all() and np.any(long.out_f64[core.N:]) and not np.any(long.out_f64[long.fade_b:, :6]),
+          "LONG 꼬리")
+    invariants_ok(verify.verify(long))
+    again = run_prepared(prep)
+    check((again.n_out, again.fade_b) == (core.N, 96000) and np.array_equal(again.out_f64, standard.out_f64),
+          "LONG 뒤의 STANDARD 출력이 달라짐")
+
+
+def extended_config(space, **kwargs):
+    return dataclasses.replace(quick_config(), **acoustics.design_room(*space)["values"], **kwargs)
+
+
+def test_near_low_calibration():
+    """근거리 확장 설정: 저역 보정이 예측한 비와 실제 출력의 비가 같다(직접음 꼬리 에너지의 상쇄 오차 없음).
+
+    합성 5.1은 상쇄 오차가 허용치보다 작아, 기준 입력이 있으면 그것으로 확인한다.
+    """
+    cfg = extended_config((19.0, 19.0, 7.6, 1.2, 1.0))
+    ref_input = os.environ.get("BRIR_REF_INPUT")
+    if ref_input:
+        ref = modify_brir.prepare(ref_input, config=cfg)
+        result = core.run_core(
+            ref["x_core"], ref["t0s"], cfg, log, layout=ref["loaded"].layout, early_modes=ref["early"]["modes"],
+            noise_floor_info=ref["noise_floor"], lfe_info=ref["lfe_info"],
+            canonical_input=ref["meta"].is_exact_canonical)
+    else:
+        result = run_prepared(base_51()[0], cfg)
+    cfg, y = result.config, result.out_f32.astype(np.float64)
+    errors = {}
+    for c in result.plan.active:
+        info = result.synthesis_info[c]
+        got = core.metrics(result.plan.pair(y, c), result.t0s[c], cfg.window,
+                           fade_b=result.fade_b)["low_minus_mid_ratio_db"]
+        errors[c] = round(got - (cfg.low_rel_db + info["err_low_db"] - info["err_50_plus_db"]), 3)
+    print(f"    저역 비 실측 - 보정 예측(dB): {errors}")
+    check(all(abs(v) <= 0.2 for v in errors.values()), f"저역 비 불일치: {errors}")
+
+
+def test_low_clamp():
+    """저역 이득이 물리 하한에 고정돼도 초기/후기 에너지는 그대로 맞는다."""
+    prep = base_51()[0]
+    result = run_prepared(prep, extended_config((6.0, 8.0, 3.0, 2.5, 0.6)))
+    checks = verify.verify(result)
+    clamped = [c for c in result.plan.active if result.synthesis_info[c]["low_clamped"]]
+    check(clamped, "저역이 고정된 채널이 없음")
+    free = [c for c in result.plan.active if result.synthesis_info[c]["limiter_reduction_db"] == 0.0]
+    check(free, "리미터가 걸리지 않은 채널이 없음")
+    errors = {c: (round(checks["channels"][c]["e_early_db"] - result.tg["e20_50_db"], 3),
+                  round(checks["channels"][c]["e_late_db"] - result.tg["tail_50_plus_db"], 3)) for c in free}
+    print(f"    고정 {clamped}, 초기/후기 오차(dB): {errors}")
+    check(all(abs(v) <= 0.03 for pair in errors.values() for v in pair), f"초기/후기 오차: {errors}")
 
 
 def test_profiles_and_legacy():
@@ -895,7 +1001,8 @@ TESTS = [test_ref_early_classify, test_ref_profiles, test_short_t0, test_resampl
          test_synthetic_fallback, test_truncated_300ms, test_long_60hz_mode, test_lfe_modes,
          test_workers_determinism, test_param_extremes_and_guards, test_window_corners, test_profiles_and_legacy,
          test_large_hall_workers, test_impulcifer_outputs, test_acoustics_and_rigid_sphere,
-         test_freq_decay_physics, test_low_ild_edges, test_freq_decay_corners]
+         test_freq_decay_physics, test_low_ild_edges, test_freq_decay_corners, test_room_design_and_long_ir,
+         test_near_low_calibration, test_low_clamp]
 
 
 def main():

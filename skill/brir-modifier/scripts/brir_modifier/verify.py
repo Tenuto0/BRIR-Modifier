@@ -14,7 +14,7 @@ from scipy.ndimage import uniform_filter1d
 from scipy.signal import butter, hilbert, sosfilt
 
 from . import core
-from .core import FS, N, db, ms
+from .core import FS, db, ms
 from .dsp import Pool, _sosfilt, fast_sosfiltfilt
 
 K_SOS = np.array([
@@ -65,7 +65,7 @@ def early_checks(plan, cfg, c, rendered, dry, t0, win):
     """
     final, noap, info = rendered["early_final"], rendered["noap_final"], rendered["info"]["early"]
     dry_f = core.bp(dry[:t0 + ms(60)], "xc")
-    ac = core.early_autocorr_max(final, t0)
+    ac = core.early_autocorr_max(final, t0, win=win)
     xc = core.early_xcorr_max(dry_f, final, t0, win)
     basis = core.early_control_basis(final, t0, win)
     ac_max, xc_max, seen = -math.inf, -math.inf, 0
@@ -89,7 +89,18 @@ def early_checks(plan, cfg, c, rendered, dry, t0, win):
     }
 
 
-def _channel(result, y, c, th):
+def _mid_residual(dry, t0, win):
+    """직접음의 t0+5ms~win.a 중역 에너지 / t0+5ms까지의 에너지."""
+    m = core.bp(dry[:t0 + ms(win.a) + ms(40)], "mid")
+    return core.energy(m, t0 + ms(5), t0 + ms(win.a)) / max(core.energy(m, 0, t0 + ms(5)), 1e-30)
+
+
+def _residual_shift(theory, residual):
+    """이론 반사 에너지 theory(직접음 대비)에 직접음 잔류가 더해질 때 직접음 대 반사 비가 낮아지는 양(dB)."""
+    return db((theory + residual) / max(theory, 1e-30))
+
+
+def _channel(result, y, c, th, scale_eff):
     """채널 1개의 지표와 합격 여부. 반환: (기록, 판정 dict, 내부 배열)."""
     plan, cfg, x = result.plan, result.config, result.x_core
     t0, trans, tg = result.t0s[c], result.trans, result.tg
@@ -102,7 +113,12 @@ def _channel(result, y, c, th):
     diff = float(np.abs(yi[:head] - exp[:head]).max())
     added = yi[:end] - exp
     prot = db(np.sum(added[head:] ** 2) / np.sum(exp[:head] ** 2))
-    m = core.metrics(yi, t0, win, mid)
+    m = core.metrics(yi, t0, win, mid, result.fade_b)
+    drr_min, over_min = th["drr"], th["direct_over_5_50"]
+    if cfg.is_extended:  # 게이트 전 직접음에 남은 중역 에너지도 반사로 잡히므로 하한에 반영한다
+        residual = _mid_residual(result.dry[c], t0, win)
+        drr_min -= _residual_shift(trans["pre50"] + trans["post50"], residual)
+        over_min -= _residual_shift(core.lin(cfg.early_db), residual)
     peak = core.peak_20_50(yi, t0, result.dref[c], win)
     ev = core.plateau_eval(yi, t0, trans["P_target"], win, mid, oct_rho=result.oct_rho)
     cached = result.input_stats or {}  # 입력만의 값. 출력 지표는 모두 여기서 새로 계산한다
@@ -161,13 +177,13 @@ def _channel(result, y, c, th):
         "low_ratio": cfg.low_rel_db - 1.0 <= m["low_minus_mid_ratio_db"] <= cfg.low_rel_db + 1.0,
         "seg_20_50": abs(m["e_early_db"] - tg["e20_50_db"]) <= 0.2,  # 항목 이름은 유지, 창은 win
         "seg_50_plus": abs(m["e_late_db"] - tg["tail_50_plus_db"]) <= 0.2,
-        "seg_50_160": abs(m["e_late_160_db"] - trans["e50_160_expected_db"]) <= 0.7,
-        "seg_80_250": abs(m["e80_250_db"] - trans["e80_250_expected_db"]) <= 0.7,
+        "seg_50_160": abs(m["e_late_160_db"] - trans["e50_160_expected_db"]) <= 0.7 * scale_eff,
+        "seg_80_250": abs(m["e80_250_db"] - trans["e80_250_expected_db"]) <= 0.7 * scale_eff,
         "seg_500_plus": m["e500_plus_db"] <= (-33.0 if cfg.is_legacy_default
                                               else trans["e500_plus_expected_db"] + 3.0),
         "direct_over_5_50": m["direct_over_5_50_db" if cfg.is_legacy_default else "direct_over_e_early_db"]
-                            >= th["direct_over_5_50"],
-        "ch_drr": m["drr_db"] >= th["drr"],
+                            >= over_min,
+        "ch_drr": m["drr_db"] >= drr_min,
         "ch_c50": m["c50_db"] >= th["c50"],
         "ch_c80": m["c80_db"] >= th["c80"],
         "c80_4k": m["c80_4k_db"] >= th["c80_4k"],
@@ -187,7 +203,15 @@ def _channel(result, y, c, th):
     if result.early_modes[c] == "synthetic":
         na = [k for k in SYNTHETIC_NA if ok.pop(k, None) is not None]
 
+    # 저역 이득이 물리 하한에 고정된 채널은 +3dB까지 target에서 빼고 참고로 남긴다
+    low_clamped = bool(cfg.is_extended and r["info"].get("low_clamped")
+                       and cfg.low_rel_db + 1.0 < m["low_minus_mid_ratio_db"] <= cfg.low_rel_db + 3.0)
+    if low_clamped:
+        del ok["low_ratio"]
+
     record = dict(m)
+    if low_clamped:
+        record["low_ratio_clamped"] = True
     record.update(t0_samples=t0, early_mode=result.early_modes[c], direct_max_abs_diff=diff,
                   added_5_20ms_rel_direct_db=prot, peak_20_50_db=peak, early=ec, not_applicable=na,
                   gated_direct_20_100_delta_db=dry_low, output_20_100_delta_db=out_low,
@@ -234,7 +258,11 @@ def _box5(v):
     return c[np.minimum(i + 1, len(v))] - c[np.maximum(i - 4, 0)]
 
 
-def _burst_ok(result, y, pool):
+def _burst_ok(result, y, pool, gain_db=0.0):
+    """반환: (합격, 원 레벨이 직접음 정점의 2배 미만인지).
+
+    확장 설정에서 gain_db가 음수면 권장 게인을 적용한 레벨로 합격을 판정한다.
+    """
     plan = result.plan
     rng = np.random.default_rng(result.config.base_seed)
     t = np.arange(int(0.15 * FS)) / FS
@@ -254,14 +282,14 @@ def _burst_ok(result, y, pool):
 
         return run
 
-    long_conv = noise_convolver(core.FADE_B)
+    long_conv = noise_convolver(result.fade_b)
     dry_conv = noise_convolver(max(result.t0s[c] for c in plan.active) + ms(5))  # 직접음은 짧다
 
     def peaks(chs):
         """조합의 (버스트 정점, 직접음 버스트 정점). 컨볼루션이 선형이라 먼저 합산하고 한 번만 건다."""
-        body = plan.pair(y, chs[0])[:core.FADE_B]  # FADE_B 뒤는 0이다
+        body = plan.pair(y, chs[0])[:result.fade_b]  # fade_b 뒤는 0이다
         for c in chs[1:]:
-            body = body + plan.pair(y, c)[:core.FADE_B]
+            body = body + plan.pair(y, c)[:result.fade_b]
         direct = np.zeros((max(result.t0s[c] for c in chs) + ms(5), 2))
         for c in chs:
             end = result.t0s[c] + ms(5)
@@ -272,11 +300,14 @@ def _burst_ok(result, y, pool):
                 out.append(float(np.maximum(v.max(), -v.min())))  # NaN은 그대로 전파된다
         return out
 
-    ok = True
+    gain_lin = 10.0 ** (gain_db / 20.0) if result.config.is_extended and gain_db < 0 else 1.0
+    ok, raw_ok = True, True
     for got in pool.map(peaks, cases):
         for max_full, max_d in (got[:2], got[2:]):
-            ok &= bool(np.isfinite(max_full) and max_d > 0 and max_full * (0.5 / max_d) < 1.0)
-    return ok
+            valid = bool(np.isfinite(max_full) and max_d > 0)
+            ok &= bool(valid and max_full * gain_lin * (0.5 / max_d) < 1.0)
+            raw_ok &= bool(valid and max_full * (0.5 / max_d) < 1.0)
+    return ok, raw_ok
 
 
 def _kurtosis(x):
@@ -294,16 +325,24 @@ def verify(result, progress=None):
     scale = max(1.0, math.sqrt(13.0 / max(M, 1)))
     th = thresholds(cfg, trans)
     inv, tgt, adv = {}, {}, {}
+    extended, notes = cfg.is_extended, []
+    # 후기의 유효 길이가 기본 설정보다 짧으면 통계 요동이 커지므로 그만큼 리플과 구간 비의 허용치를 넓힌다
+    scale_eff, short_tail = 1.0, False
+    if extended:
+        ref = core.ShapeConfig()
+        ref_eff = core.late_eff_len_s(ref, core.solve_transition(ref.early_db, ref.late_db, ref))
+        scale_eff = min(2.2, max(1.0, math.sqrt(ref_eff / max(core.late_eff_len_s(cfg, trans), 1e-6))))
+        short_tail = bool(core.envelope_db_for(0.5, cfg) < -60.0)  # 500ms에는 잔향이 남지 않는다
 
     # ---- invariant
-    inv["format"] = y.shape == (N, layout.n_channels)
+    inv["format"] = y.shape == (result.n_out, layout.n_channels)
     inv["finite"] = bool(np.isfinite(y).all())
     used = {i for c in active for i in (plan.spk[c].left_idx, plan.spk[c].right_idx)}
     lfe = layout.lfe_speaker()
     silent = [i for sp in layout.speakers if sp.role != "lfe"
               for i in (sp.left_idx, sp.right_idx) if i not in used]
     inv["silent_zero"] = not np.any(y[:, silent])
-    inv["tail_zero"] = not np.any(y[core.FADE_B:, sorted(used)])
+    inv["tail_zero"] = not np.any(y[result.fade_b:, sorted(used)])
     lfe_ok = True
     if lfe is not None:
         cols = [lfe.left_idx, lfe.right_idx]
@@ -326,34 +365,45 @@ def verify(result, progress=None):
     for c in active:
         log(f"  검증 {c}")
     with Pool(cfg.workers) as pool:
-        for c, (record, _, internal) in zip(active, pool.map(lambda c: _channel(result, y, c, th), active)):
+        for c, (record, _, internal) in zip(
+                active, pool.map(lambda c: _channel(result, y, c, th, scale_eff), active)):
             channels[c], inner[c] = record, internal
         log("  클릭/스네어, 게인 검증")
-        burst = _burst_ok(result, y, pool)
+        level_in, level_out = (db(np.mean([inner[c][key] for c in plan.ground])) for key in ("k_in", "k_out"))
+        gain = {"raw_convolver_gain_db": level_in - level_out}
+        burst, burst_raw = _burst_ok(result, y, pool, gain_db=gain["raw_convolver_gain_db"])
     inv["direct_preserved"] = all(inner[c]["diff"] <= 1e-6 for c in active)
     for key in sorted({k for c in active for k in channels[c]["pass"]}):
         tgt[key] = all(channels[c]["pass"].get(key, True) for c in active)
+    if any(channels[c].get("low_ratio_clamped") for c in active):
+        adv["low_ratio_clamped"] = False
+        notes.append("일부 채널의 저역 잔향이 물리 하한에 걸림")
 
     # ---- 채널 간 균일성, 플래토
     if M >= 2:
         tgt["span_20_50"] = float(np.ptp([channels[c]["e_early_db"] for c in active])) <= 0.4
         tgt["span_50_plus"] = float(np.ptp([channels[c]["e_late_db"] for c in active])) <= 0.4
-    length = N - max(t0s.values())
+    length = result.n_out - max(t0s.values())
     mean_dens = np.mean([inner[c]["dens"][t0s[c]:t0s[c] + length] / result.D[c] for c in active], axis=0)
     tgt["smooth_60_400_mean"] = core.smooth_dev(mean_dens, 0, trans["P_target"], win) <= min(2.5, 1.0 * scale)
     plat = {c: inner[c]["ev"] for c in active}
     first = plat[active[0]]
     for f in core.PLAT_OCT_F:
         limit_ch = core.SEG_CH_TOL[f]
-        tgt[f"seg_ratio_ch_{f}"] = all(abs(plat[c]["seg_dev_db"][f]) <= limit_ch for c in active)
+        tgt[f"seg_ratio_ch_{f}"] = all(abs(plat[c]["seg_dev_db"][f]) <= limit_ch * scale_eff for c in active)
         seg = db(np.mean([plat[c]["seg_ratio_lin"][f] for c in active])) - first["th_seg_db"][f]
         taper = db(np.mean([plat[c]["taper_ratio_lin"][f] for c in active])) - first["th_taper_db"][f]
-        tgt[f"seg_ratio_mean_{f}"] = abs(seg) <= min(limit_ch, core.SEG_MEAN_TOL[f] * scale)
-        tgt[f"taper_ratio_mean_{f}"] = abs(taper) <= min(2.5, core.TAPER_MEAN_TOL[f] * scale)
+        tgt[f"seg_ratio_mean_{f}"] = abs(seg) <= min(limit_ch, core.SEG_MEAN_TOL[f] * scale) * scale_eff
+        tgt[f"taper_ratio_mean_{f}"] = abs(taper) <= min(2.5, core.TAPER_MEAN_TOL[f] * scale) * scale_eff
     cut = db(np.mean([plat[c]["rel_500_lin"] for c in active])) - db(first["th_500_lin"])
     tgt["cutoff_500ms_rel_mean"] = abs(cut) <= 1.5
-    tgt["ripple_hi_mean"] = float(np.mean([plat[c]["ripple_hi_ears"] for c in active])) <= 1.5
-    tgt["ripple_hi_max"] = float(np.max([plat[c]["ripple_hi_ears"] for c in active])) <= 2.0
+    tgt["ripple_hi_mean"] = float(np.mean([plat[c]["ripple_hi_ears"] for c in active])) <= 1.5 * scale_eff
+    tgt["ripple_hi_max"] = float(np.max([plat[c]["ripple_hi_ears"] for c in active])) <= 2.0 * scale_eff
+    if short_tail:
+        for key in ("cutoff_500ms_rel_mean", "seg_500_plus",
+                    *(f"taper_ratio_mean_{f}" for f in core.PLAT_OCT_F)):
+            if key in tgt:
+                adv[key] = tgt.pop(key)
 
     # ---- ETC 500ms
     etc_hp = float(np.median([inner[c]["etc_hp"] for c in active]))
@@ -383,28 +433,52 @@ def verify(result, progress=None):
     main_band = (core.EQ_C >= 245) & (core.EQ_C <= 8100)
     low_band = (core.EQ_C >= 60) & (core.EQ_C <= 205)
     group = adv if any(result.early_modes[c] == "synthetic" for c in plan.ground) else tgt
-    group["spectrum_250_8k"] = bool(np.all(np.abs(dev[main_band]) <= 1.5))
-    group["spectrum_63_200"] = bool(np.all((dev[low_band] >= -0.5) & (dev[low_band] <= 2.5)))
+    if extended:
+        # 250Hz~8kHz는 의도한 공기 흡수와 고역 감쇠를 뺀 편차로 본다
+        dev_main = dev - core.ground_expected_dev(cfg, result.eq_info, trans)
+        group["spectrum_250_8k"] = bool(np.all(np.abs(dev_main[main_band]) <= 1.5))
+        # 63~100Hz는 잔향이 늘어난 만큼 중역 기준이 올라가므로 절대 레벨로 본다
+        sub = low_band & (core.EQ_C <= 105)
+        upper = low_band & (core.EQ_C > 105)
+        abs_dev = 10 * np.log10(So) - 10 * np.log10(Si)
+        group["spectrum_63_200"] = bool(-0.5 <= np.mean(abs_dev[sub]) <= 2.5
+                                        and np.all((abs_dev[sub] >= -1.0) & (abs_dev[sub] <= 3.0)))
+        adv["spectrum_125_200"] = bool(np.all((dev[upper] >= -0.5) & (dev[upper] <= 2.5)))
+        thinnest = float(dev[sub].min())
+        if thinnest < -1.5:
+            notes.append(f"저역이 약 {abs(thinnest):.1f} dB 얇아짐")
+    else:
+        group["spectrum_250_8k"] = bool(np.all(np.abs(dev[main_band]) <= 1.5))
+        group["spectrum_63_200"] = bool(np.all((dev[low_band] >= -0.5) & (dev[low_band] <= 2.5)))
 
     # ---- 좌우 쌍의 총 ILD와 직접음 ILD 순서
     clamped = set(result.order_clamped or [])
     tot, tot_clamped, tot_detail = [], [], {}
+    # 확장 설정에서 잔향이 조금(1dB 이하) 늘면, 확산 에너지가 더해져 총 ILD가 줄어드는 만큼 지상 쌍의 하한을 내린다
+    diffuse = extended and 0.0 < result.drr_delta_db <= 1.0
     for left, right in plan.lr_pairs:
-        devs = []
+        devs, preds = [], []
         for c in (left, right):
             az = plan.az[c]
             devs.append(core.side_ild(inner[c]["ear_out"], az) - core.side_ild(inner[c]["ear_in"], az))
+            if diffuse:
+                in_ear, i = inner[c]["ear_in"], core.ipsi_index(az)
+                e_diff = max((float(np.sum(inner[c]["ear_out"])) - float(np.sum(in_ear))) / 2.0, 0.0)
+                preds.append(db((in_ear[i] + e_diff) / (in_ear[1 - i] + e_diff)) - db(in_ear[i] / in_ear[1 - i]))
         mean = float(np.mean(devs))
         if plan.role[left] == "ceiling":
             ok = mean <= 0.6 and max(devs) <= 1.0
+        elif diffuse:
+            ok = (float(np.mean(preds)) - 0.6 <= mean <= 0.6
+                  and all(p - 1.0 <= d <= 1.0 for d, p in zip(devs, preds)))
         else:
             ok = abs(mean) <= 0.6 and max(abs(v) for v in devs) <= 1.0
         key = f"{left}/{right}"
         tot_detail[key] = {"pair_mean_dev_db": mean, "channel_dev_db": devs, "pass": bool(ok),
                            "clamped_by_order": key in clamped}
         (tot_clamped if key in clamped else tot).append(bool(ok))
-    if tot:
-        tgt["tot_ild_pair"] = all(tot)
+    if tot:  # DRR이 크게 바뀌는 확장 설정에서는 총 ILD가 원본과 달라지는 것이 정상이다
+        (adv if extended and abs(result.drr_delta_db) > 1.0 else tgt)["tot_ild_pair"] = all(tot)
     if tot_clamped:
         adv["tot_ild_pair_clamped"] = all(tot_clamped)
     side = plan.mid_pair_order()[1]
@@ -424,14 +498,18 @@ def verify(result, progress=None):
         t0 = min(t0s["FL"], t0s["FR"])
         s = plan.pair(y, "FL") + plan.pair(y, "FR")
         sx = plan.pair(x, "FL") + plan.pair(x, "FR")
-        pm = core.metrics(s, t0, win, inner["FL"]["mid"] + inner["FR"]["mid"])
+        pm = core.metrics(s, t0, win, inner["FL"]["mid"] + inner["FR"]["mid"], result.fade_b)
         early_ic = core.broad_ic(core.bp(s[:t0 + ms(win.b) + ms(100)], "ic")[t0 + ms(win.a):t0 + ms(win.b)])
 
         def lr(v):
             return db(np.sum(v[:, 0] ** 2) / np.sum(v[:, 1] ** 2))
 
         pic = core.late_ic(inner["FL"]["comp_seg"] + inner["FR"]["comp_seg"], -ms(100))  # 잘라 둔 구간 기준 t0
-        tgt["phantom_drr"] = pm["drr_db"] >= th["phantom_drr"]
+        phantom_min = th["phantom_drr"]
+        if extended:
+            residual = _mid_residual(result.dry["FL"] + result.dry["FR"], t0, win)
+            phantom_min -= _residual_shift(trans["pre50"] + trans["post50"], residual)
+        tgt["phantom_drr"] = pm["drr_db"] >= phantom_min
         tgt["phantom_c50"] = pm["c50_db"] >= th["phantom_c50"]
         tgt["phantom_c80"] = pm["c80_db"] >= th["phantom_c80"]
         tgt["phantom_lr"] = abs(lr(s) - lr(sx)) <= 0.3
@@ -450,14 +528,14 @@ def verify(result, progress=None):
     adv["kurtosis_250_mean"] = abs(float(np.mean(k_250)) - 3.0) <= 0.4
 
     tgt["burst_no_clip"] = burst
-    level_in, level_out = (db(np.mean([inner[c][key] for c in plan.ground])) for key in ("k_in", "k_out"))
-    gain = {"raw_convolver_gain_db": level_in - level_out}
+    if burst and not burst_raw:  # 확장 설정에서 권장 게인을 적용해야만 통과한 경우
+        notes.append("권장 게인을 적용하세요")
 
     checks = {name: {k: bool(v) for k, v in group.items()}
               for name, group in (("invariant", inv), ("target", tgt), ("advisory", adv))}
     failures = [f"{name}:{k}" for name in ("invariant", "target") for k, v in checks[name].items() if not v]
     return {"checks": checks, "passed": not failures, "failures": failures,
-            "advisories": [k for k, v in checks["advisory"].items() if not v],
+            "advisories": [k for k, v in checks["advisory"].items() if not v] + notes,
             "recommended_gain": gain, "channels": channels, "tot_ild": tot_detail,
             "etc_500ms_median_db": {"hp200": etc_hp, "broadband": etc_bb}}
 

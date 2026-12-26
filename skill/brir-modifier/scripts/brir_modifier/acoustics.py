@@ -5,6 +5,19 @@ import math
 
 import numpy as np
 
+ROOM_RANGES = {
+    "width_m": (3.0, 40.0),
+    "depth_m": (3.0, 40.0),
+    "height_m": (2.2, 20.0),
+    "distance_m": (0.8, 15.0),
+    "reverb_s": (0.25, 2.5),
+}
+# 경험적 보정 상수(실측 물리 상수가 아님; 기본 19x19x7.6m / 3.8m / 1.0s를 약 0.1~0.2 dB 안으로 재현)
+ITDG_WALL_FACTOR = 0.80
+MIX_TIME_FACTOR = 1.10
+EARLY_LATE_DENSITY_K = 5.9
+EQ_TOP_HZ = 1000.0 * 2.0 ** (11 / 3)  # EQ가 실제로 제어하는 최고 대역
+
 
 def iso9613_alpha_db_per_m(f_hz, temp_c=20.0, rh=50.0, p_kpa=101.325):
     """ISO 9613-1 순음 공기 흡수 계수(dB/m). 스칼라면 float, 배열이면 ndarray."""
@@ -69,25 +82,133 @@ def estimate_room(cfg, trans=None, fs=48000):
     else:
         dc_label = "임계 거리 부근·잔향 우세"
 
-    # Lindau et al. 2012의 t_mp = 20 V/S + 12와 1:1:0.4 형상(V/S = W/9), Eyring(a0 = 0.30)의 기하 평균
-    w_mix = 0.45 * (cfg.early_end_ms - 12.0)
-    w_t = 55.9 * 0.30 * cfg.decay_t
-    width = math.sqrt(w_mix * w_t)
-    height = 0.4 * width
-    volume = 0.4 * width ** 3
-    dc_m = 0.057 * math.sqrt(2.5 * volume / cfg.decay_t)
-    distance = dc_m * r_over_dc
-    floor_path = 2.0 * max(height - 1.2, 0.1)  # 귀 높이 1.2m 가정
+    rw = getattr(cfg, "room_width_m", 0.0)
+    rd = getattr(cfg, "room_depth_m", 0.0)
+    rh = getattr(cfg, "room_height_m", 0.0)
+    room_explicit = rw > 0.0 and rd > 0.0 and rh > 0.0
+    if room_explicit:
+        width, depth, height = float(rw), float(rd), float(rh)
+        volume = width * depth * height
+        surface = 2.0 * (width * depth + width * height + depth * height)
+        alpha_bar = 1.0 - math.exp(-24.0 * math.log(10.0) * volume / (343.0 * surface * cfg.decay_t))
+        dc_m = 0.057 * math.sqrt(2.5 * volume / cfg.decay_t)
+        distance = dc_m * r_over_dc
+        ceil_diff = math.hypot(distance, 2.0 * max(height - 1.2, 0.3)) - distance
+        side_diff = math.hypot(distance, min(width, depth)) - distance
+        ceiling_itdg_ms = min(ceil_diff, side_diff) / 343.0 * 1000.0
+        aspect_ratio = f"1:{depth / width:.2g}:{height / width:.2g}"
+    else:
+        # Lindau et al. 2012의 t_mp = 20 V/S + 12와 1:1:0.4 형상(V/S = W/9), Eyring(a0 = 0.30)의 기하 평균
+        w_mix = 0.45 * (cfg.early_end_ms - 12.0)
+        w_t = 55.9 * 0.30 * cfg.decay_t
+        width = math.sqrt(w_mix * w_t)
+        height = 0.4 * width
+        volume = 0.4 * width ** 3
+        dc_m = 0.057 * math.sqrt(2.5 * volume / cfg.decay_t)
+        distance = dc_m * r_over_dc
+        floor_path = 2.0 * max(height - 1.2, 0.1)  # 귀 높이 1.2m 가정
+        depth = width
+        alpha_bar = 1.0 - math.exp(-width / (55.9 * cfg.decay_t))
+        ceiling_itdg_ms = (math.sqrt(distance ** 2 + floor_path ** 2) - distance) / 343.0 * 1000.0
+        aspect_ratio = "1:1:0.4"
     return _finite({
-        "width_m": width, "depth_m": width, "height_m": height, "volume_m3": volume,
+        "width_m": width, "depth_m": depth, "height_m": height, "volume_m3": volume,
         "distance_m": distance, "dc_m": dc_m, "r_over_dc": r_over_dc, "dc_label": dc_label, "drr_db": drr_db,
         "t30_eff_s": None if trans is None else _t30(trans["P_target"], fs),
-        "alpha_bar": 1.0 - math.exp(-width / (55.9 * cfg.decay_t)),
-        "ceiling_itdg_ms": (math.sqrt(distance ** 2 + floor_path ** 2) - distance) / 343.0 * 1000.0,
+        "alpha_bar": alpha_bar,
+        "ceiling_itdg_ms": ceiling_itdg_ms,
         "decay_by_hz": {str(f): float(decay_time_at(f, cfg.decay_t, cfg.freq_decay))
                         for f in (1000, 4000, 8000, 16000)},
-        "q_assumed": 2.5, "aspect_ratio": "1:1:0.4",
+        "q_assumed": 2.5, "aspect_ratio": aspect_ratio,
+        "ir_duration_s": (128426 / fs) if cfg.decay_t > 1.5 else (96000 / fs),  # core.IRSpec의 fade_b / fs
+        "room_explicit": room_explicit,
     })
+
+
+def _round_half(x):
+    """0.5ms 단위(이진 부동소수점에서 정확하다)."""
+    return round(x * 2.0) / 2.0
+
+
+def design_room(width_m, depth_m, height_m, distance_m, reverb_s, *, base_values=None,
+                early_bounds=(-18.0, 6.0), late_bounds=(-20.0, 6.0)):
+    """직육면체 공간, 음원 거리, 잔향 시간에서 ShapeConfig 값을 유도한다.
+
+    반환: {"values", "achieved_distance_m", "saturated", "notes", "alpha_bar", "dc_m"}.
+    """
+    inputs = {"width_m": width_m, "depth_m": depth_m, "height_m": height_m, "distance_m": distance_m,
+              "reverb_s": reverb_s}
+    for name, value in inputs.items():
+        lo, hi = ROOM_RANGES[name]
+        if not (math.isfinite(value) and lo <= value <= hi):
+            raise ValueError(f"{name}은(는) {lo} ~ {hi} 범위여야 합니다: {value}")
+    W, D, H, r = float(width_m), float(depth_m), float(height_m), float(distance_m)
+    if r > math.hypot(W, D):
+        raise ValueError(f"distance_m은 바닥 대각선({math.hypot(W, D):.2f} m) 이하여야 합니다: {r}")
+
+    decay_t = round(float(reverb_s), 2)
+    V = W * D * H
+    S = 2.0 * (W * D + W * H + D * H)
+    alpha_bar = 1.0 - math.exp(-24.0 * math.log(10.0) * V / (343.0 * S * decay_t))
+    d_c = 0.057 * math.sqrt(2.5 * V / decay_t)
+    E_rev = (r / d_c) ** 2
+    itdg_raw = ITDG_WALL_FACTOR * min(math.hypot(r, 2.0 * max(H - 1.2, 0.3)) - r,
+                                      math.hypot(r, min(W, D)) - r) / 343.0 * 1000.0
+    itdg_ms = _round_half(max(10.0, min(35.0, itdg_raw)))
+    t_mp = 20.0 * (V / S) + 12.0
+    early_end_ms = _round_half(max(max(30.0, itdg_ms + 20.0),
+                                   min(min(90.0, itdg_ms + 55.0), MIX_TIME_FACTOR * t_mp)))
+    w_er = early_end_ms - itdg_ms
+    buildup_end_ms = _round_half(max(itdg_ms + 10.0, min(early_end_ms - 10.0, itdg_ms + 0.74 * w_er)))
+    plateau_ms = float(round(max(early_end_ms + 20.0,
+                                 min(350.0, early_end_ms + 20.0 + 0.55 * max(early_end_ms - 25.0, 0.0)))))
+    L_early = 343.0 * (itdg_ms + early_end_ms) / 2000.0
+    da = iso9613_alpha_db_per_m(EQ_TOP_HZ) - iso9613_alpha_db_per_m(4000.0)
+    air_max_db = round(max(-6.0, min(0.0, -da * L_early)), 1)
+    tau_eff_ms = w_er - 0.5 * (buildup_end_ms - itdg_ms)
+    early_peak_rel_db = round(max(-12.0, min(-6.0, 5.8 - 10.0 * math.log10(tau_eff_ms))), 1)
+    tau_early = tau_eff_ms / 1000.0
+    tau_late = (plateau_ms - early_end_ms) / 1000.0 + decay_t / (6.0 * math.log(10.0))
+    f_early = (EARLY_LATE_DENSITY_K * tau_early) / (EARLY_LATE_DENSITY_K * tau_early + tau_late)
+
+    e_lo, e_hi = early_bounds
+    l_lo, l_hi = late_bounds
+    early_db = 10.0 * math.log10(max(E_rev * f_early, 1e-30))
+    late_db = 10.0 * math.log10(max(E_rev * (1.0 - f_early), 1e-30))
+    early_clamped = max(e_lo, min(e_hi, early_db))
+    late_clamped = max(l_lo, min(l_hi, late_db))
+    if early_clamped != early_db:  # 잘린 쪽에서 남은 에너지를 다른 쪽에 싣는다
+        rem = E_rev - 10.0 ** (early_clamped / 10.0)
+        if rem > 0.0:
+            late_db = 10.0 * math.log10(rem)
+    elif late_clamped != late_db:
+        rem = E_rev - 10.0 ** (late_clamped / 10.0)
+        if rem > 0.0:
+            early_db = 10.0 * math.log10(rem)
+    early_db = round(max(e_lo, min(e_hi, early_db)), 1)
+    late_db = round(max(l_lo, min(l_hi, late_db)), 1)
+    achieved = d_c * math.sqrt(10.0 ** (early_db / 10.0) + 10.0 ** (late_db / 10.0))
+    saturated = ((early_db <= e_lo and late_db <= l_lo) or (early_db >= e_hi and late_db >= l_hi)
+                 or abs(achieved - r) > max(0.15, 0.08 * r))
+
+    notes = []
+    if saturated:
+        notes.append(f"요청 거리 {r:.1f} m가 DSP 잔향 범위를 넘어 약 {achieved:.1f} m 수준으로 제한되었습니다")
+    if r > 0.45 * math.hypot(W, D):
+        notes.append("음원 거리가 공간 크기 대비 멉니다(벽면 인접 가정)")
+    if alpha_bar < 0.03:
+        notes.append(f"등가 흡음률이 매우 낮습니다(ᾱ={alpha_bar:.2f})")
+    if alpha_bar > 0.85:
+        notes.append(f"등가 흡음률이 매우 높습니다(ᾱ={alpha_bar:.2f})")
+    if decay_t > 1.5:
+        notes.append(f"긴 잔향(T={decay_t:.2f} s)을 담기 위해 IR 길이를 2.68 s로 자동 연장합니다")
+
+    values = dict(base_values or {})
+    values.update(early_db=early_db, late_db=late_db, decay_t=decay_t, itdg_ms=itdg_ms, early_end_ms=early_end_ms,
+                  buildup_end_ms=buildup_end_ms, plateau_ms=plateau_ms, air_start_hz=4000.0, air_max_db=air_max_db,
+                  early_peak_rel_db=early_peak_rel_db, room_width_m=W, room_depth_m=D, room_height_m=H)
+    return {"values": values, "achieved_distance_m": achieved, "saturated": bool(saturated), "notes": notes,
+            "alpha_bar": alpha_bar, "dc_m": d_c}
 
 
 def format_room_summary(metrics):

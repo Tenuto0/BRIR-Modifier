@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import functools
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,17 +24,25 @@ from .dsp import (FS, N, Pool, bp_sos, bp_zi, db, density_flatten, fast_sosfiltf
                   itd_from_filtered, lin, ms, onset, stft_circular, warp_phase,
                   warp_plan)
 
-# 허용 범위 (ShapeConfig)
-CONFIG_RANGES = {"early_db": (-12.0, -2.0), "late_db": (-15.0, -2.0), "low_rel_db": (-12.0, -2.0),
+# 확장 전의 허용 범위. 벗어난 설정만 ShapeConfig.is_extended다
+LEGACY_CONFIG_RANGES = {"early_db": (-12.0, -2.0), "late_db": (-15.0, -2.0), "low_rel_db": (-12.0, -2.0),
                  "plateau_ms": (80.0, 350.0), "decay_t": (0.35, 1.5),
                  "itdg_ms": (18.0, 25.0), "early_end_ms": (45.0, 65.0),
                  "air_start_hz": (2000.0, 12000.0), "air_max_db": (-3.0, 0.0),
-                 "early_peak_rel_db": (-12.0, -6.0), "freq_decay": (0.0, 1.0)}  # buildup_end_ms는 조건부 범위라 __post_init__에서 검사
+                 "early_peak_rel_db": (-12.0, -6.0), "freq_decay": (0.0, 1.0)}
+# 허용 범위 (ShapeConfig). buildup_end_ms는 조건부 범위라 __post_init__에서 검사
+CONFIG_RANGES = {"early_db": (-18.0, 6.0), "late_db": (-20.0, 6.0), "low_rel_db": (-12.0, -2.0),
+                 "plateau_ms": (50.0, 350.0), "decay_t": (0.25, 2.5),
+                 "itdg_ms": (10.0, 35.0), "early_end_ms": (30.0, 90.0),
+                 "air_start_hz": (2000.0, 12000.0), "air_max_db": (-6.0, 0.0),
+                 "early_peak_rel_db": (-12.0, -6.0), "freq_decay": (0.0, 1.0)}
 
 
 # ShapeConfig 중 소리를 정하는 필드. 시드와 workers 같은 계산 설정은 넣지 않는다
 SHAPE_KEYS = ("early_db", "late_db", "low_rel_db", "plateau_ms", "decay_t", "itdg_ms", "early_end_ms",
               "buildup_end_ms", "air_start_hz", "air_max_db", "early_peak_rel_db", "freq_decay")
+# 명시 공간 치수(m). 셋 다 0이면 설정에서 추정한다
+ROOM_KEYS = ("room_width_m", "room_depth_m", "room_height_m")
 
 
 def recommended_workers() -> int:
@@ -131,13 +140,22 @@ class ShapeConfig:
     air_max_db: float = -3.0
     early_peak_rel_db: float = -8.0
     freq_decay: float = 1.0  # 공기 흡수 기반 고역 감쇠(0=전대역 동일)
+    room_width_m: float = 0.0
+    room_depth_m: float = 0.0
+    room_height_m: float = 0.0
 
     def __post_init__(self):
         for key, (lo, hi) in CONFIG_RANGES.items():
             if not lo <= getattr(self, key) <= hi:
                 raise ValueError(f"{key}는 {lo} ~ {hi} 범위여야 합니다: {getattr(self, key)}")
-        if not 25.0 <= self.early_end_ms - self.itdg_ms <= 40.0:
-            raise ValueError(f"early_end_ms - itdg_ms는 25 ~ 40 ms여야 합니다: {self.early_end_ms - self.itdg_ms}")
+        if not 20.0 <= self.early_end_ms - self.itdg_ms <= 55.0:
+            raise ValueError(f"early_end_ms - itdg_ms는 20 ~ 55 ms여야 합니다: {self.early_end_ms - self.itdg_ms}")
+        room = [getattr(self, key) for key in ROOM_KEYS]
+        if not all(v == 0.0 for v in room):
+            for key, value in zip(ROOM_KEYS, room):
+                lo, hi = acoustics.ROOM_RANGES[key.removeprefix("room_")]
+                if not lo <= value <= hi:
+                    raise ValueError(f"{key}는 셋 다 0이거나 {lo} ~ {hi} 범위여야 합니다: {value}")
         if not (self.buildup_end_ms == 0.0
                 or self.itdg_ms + 10.0 <= self.buildup_end_ms <= self.early_end_ms - 10.0):
             raise ValueError(f"buildup_end_ms는 0 또는 {self.itdg_ms + 10.0} ~ {self.early_end_ms - 10.0} 범위여야 "
@@ -164,13 +182,23 @@ class ShapeConfig:
         # air_start_hz는 air_max_db가 0이면 쓰이지 않고, freq_decay는 판정에 넣지 않는다
         return (self.early_db == -5.0 and self.late_db == -6.0 and self.low_rel_db == -12.0
                 and self.plateau_ms == 200.0 and self.decay_t == 0.72 and self.uses_legacy_early
-                and self.early_peak_rel_db == -8.5)
+                and self.early_peak_rel_db == -8.5 and all(getattr(self, k) == 0.0 for k in ROOM_KEYS))
 
     @property
     def is_default_profile(self) -> bool:
         """음향 설정이 현재 기본값과 같은지."""
         default = ShapeConfig()
-        return all(getattr(self, k) == getattr(default, k) for k in SHAPE_KEYS)
+        return all(getattr(self, k) == getattr(default, k) for k in SHAPE_KEYS + ROOM_KEYS)
+
+    @property
+    def is_extended(self) -> bool:
+        """확장 전에는 만들 수 없던 설정인지. 참일 때만 처리와 검증의 확장 규칙을 쓴다."""
+        if any(getattr(self, k) > 0.0 for k in ROOM_KEYS):
+            return True
+        for key, (lo, hi) in LEGACY_CONFIG_RANGES.items():
+            if not lo <= getattr(self, key) <= hi:
+                return True
+        return not (25.0 <= self.early_end_ms - self.itdg_ms <= 40.0)
 
 
 @dataclass
@@ -220,6 +248,10 @@ class CoreResult:
     input_stats: dict = None  # 처리 중에 구한 입력(x)만의 통계. verify가 다시 계산하지 않는다
     oct_rho: dict = None  # 옥타브별 이론 밀도 보정(freq_decay=0이면 None)
     room_metrics: dict = None
+    n_out: int = N
+    fade_a: int = 91200
+    fade_b: int = 96000
+    drr_delta_db: float = 0.0  # 입력 DRR - 목표 DRR의 근사(dB). 양수면 잔향 증가(DRR 감소), 음수면 그 반대
 
 
 # ---------------------------------------------------------------- 상수
@@ -276,6 +308,28 @@ STAT_N = 98304  # 원형 정상 상태 신호의 주기(= 3 * 2^15). N보다 342
 STFT_WINDOWS = (4096, 16384)
 BRENT_MAX = 2048  # 위상 워핑 계수를 풀 때 대역당 표본 수 상한
 CHECK_NFFT = 1 << 15  # 투영 반복의 IC/리플 판정 FFT(구간 앞 0.68초)
+_NFFT_IR = 1 << 17  # 분석 FFT(NFFT_AN). 두 IR 길이가 함께 쓴다
+
+
+@dataclass(frozen=True)
+class IRSpec:
+    """출력 IR 길이와 그에 딸린 값."""
+
+    name: str
+    n_out: int
+    fade_a: int
+    fade_b: int
+    stat_n: int       # 원형 정상 상태 신호의 주기
+    nfft_an: int
+    direct_nfft: int  # 직접음 영위상 필터의 FFT
+
+
+STANDARD_IR = IRSpec("standard", N, FADE_A, FADE_B, STAT_N, _NFFT_IR, sfft.next_fast_len(N + 16384, True))
+LONG_IR = IRSpec("long", 131072, 123626, 128426, 131072, _NFFT_IR, sfft.next_fast_len(131072 + 16384, True))
+
+
+def ir_spec(cfg):
+    return LONG_IR if cfg.decay_t > 1.5 else STANDARD_IR
 
 # 옥타브 대역
 OCT_F = [125, 250, 500, 1000, 2000, 4000, 8000, 16000]
@@ -349,9 +403,9 @@ def gate_cosine(t0, start_ms, stop_ms, n=N):
     return (1.0 - ramp(rel_ms(t0, n), start_ms, stop_ms))[:, None]
 
 
-def fin_of(t0, win):
+def fin_of(t0, win, n=N):
     """후기 성분의 페이드인(기본 창에서 42~58ms)."""
-    return np.sin(np.pi / 2.0 * np.clip((rel_ms(t0) - win.fin_a) / (win.fin_b - win.fin_a), 0.0, 1.0))[:, None]
+    return np.sin(np.pi / 2.0 * np.clip((rel_ms(t0, n) - win.fin_a) / (win.fin_b - win.fin_a), 0.0, 1.0))[:, None]
 
 
 def envelope_db_for(t, cfg, decay_t=None):
@@ -366,16 +420,19 @@ def envelope_db_for(t, cfg, decay_t=None):
 @functools.lru_cache(maxsize=64)
 def late_mask(t0, cfg):
     """후기 성분에 맨 마지막에 곱하는 진폭 포락선 * 페이드인. 캐시된 배열이므로 고치지 말 것."""
-    env = np.zeros(N)
-    env[t0:] = 10.0 ** (np.maximum(envelope_db_for(np.arange(N - t0) / FS, cfg), -300.0) / 20.0)
-    return env[:, None] * fin_of(t0, cfg.window)
+    n_out = ir_spec(cfg).n_out
+    env = np.zeros(n_out)
+    env[t0:] = 10.0 ** (np.maximum(envelope_db_for(np.arange(n_out - t0) / FS, cfg), -300.0) / 20.0)
+    return env[:, None] * fin_of(t0, cfg.window, n_out)
 
 
-def out_fade():
-    g = np.ones(N)
-    n = FADE_B - FADE_A
-    g[FADE_A:FADE_B] = 0.5 + 0.5 * np.cos(np.pi * np.arange(n) / n)
-    g[FADE_B:] = 0
+@functools.lru_cache(maxsize=4)
+def out_fade(spec=STANDARD_IR):
+    """출력 끝 페이드. 캐시된 배열이므로 고치지 말 것."""
+    g = np.ones(spec.n_out)
+    n = spec.fade_b - spec.fade_a
+    g[spec.fade_a:spec.fade_b] = 0.5 + 0.5 * np.cos(np.pi * np.arange(n) / n)
+    g[spec.fade_b:] = 0
     return g[:, None]
 
 
@@ -391,7 +448,7 @@ AN_C = centers(-7, 12)     # 약 200Hz~16kHz
 EQ_C = centers(-12, 11)    # 약 63Hz~12.5kHz
 PROJ_C = centers(-9, 12)   # 125Hz~16kHz, 22개
 EQ_MID = (EQ_C > 490) & (EQ_C < 2050)
-NFFT_AN = 1 << 17
+NFFT_AN = _NFFT_IR
 IC_HI = (AN_C >= 490) & (AN_C <= 8100)
 IC_LO = (AN_C >= 245) & (AN_C < 490)
 PROJ_IC_SEL = (PROJ_C >= 245) & (PROJ_C <= 8100)
@@ -660,30 +717,31 @@ def plateau_eval(sig, t0, theory, win, mid=None, fast_oct=False, oct_rho=None):
     }
 
 
-def metrics(y, t0, win, mid=None):
+def metrics(y, t0, win, mid=None, fade_b=FADE_B):
     """고정 창 지표와 모델 창(win) 지표(e_early, e_late, direct_over_e_early, 저역 비).
 
     mid는 y를 이미 500Hz~2kHz로 거른 배열(선택)이다.
     """
     m = bp(y, "mid") if mid is None else mid
-    k = bp(y[:FADE_B + ms(10)], "k4")  # FADE_B 뒤는 0이다
+    k = bp(y[:fade_b + ms(10)], "k4")  # fade_b 뒤는 0이다
     lo = bp(y, "low")
+    n = len(y)  # 처리 출력의 길이(IRSpec.n_out)
     d = energy(m, 0, t0 + ms(5))
     seg = lambda a, b: energy(m, a, b)
-    low_ratio = db(energy(lo, t0 + ms(win.b), N) / energy(lo, 0, t0 + ms(15)))
-    late_ratio = db(seg(t0 + ms(win.b), N) / d)
+    low_ratio = db(energy(lo, t0 + ms(win.b), n) / energy(lo, 0, t0 + ms(min(15.0, win.a))))
+    late_ratio = db(seg(t0 + ms(win.b), n) / d)
     return {
         "e_early_db": db(seg(t0 + ms(win.a), t0 + ms(win.b)) / d),
         "e_late_db": late_ratio,
         "direct_over_e_early_db": db(d / seg(t0 + ms(5), t0 + ms(win.b))),
         "e_late_160_db": db(seg(t0 + ms(win.b), t0 + ms(160)) / d),
-        "drr_db": db(d / seg(t0 + ms(5), N)),
+        "drr_db": db(d / seg(t0 + ms(5), n)),
         "direct_over_5_50_db": db(d / seg(t0 + ms(5), t0 + ms(50))),
-        "c50_db": db(seg(0, t0 + ms(50)) / seg(t0 + ms(50), N)),
-        "c80_db": db(seg(0, t0 + ms(80)) / seg(t0 + ms(80), N)),
-        "c80_4k_db": db(energy(k, 0, t0 + ms(80)) / energy(k, t0 + ms(80), N)),
+        "c50_db": db(seg(0, t0 + ms(50)) / seg(t0 + ms(50), n)),
+        "c80_db": db(seg(0, t0 + ms(80)) / seg(t0 + ms(80), n)),
+        "c80_4k_db": db(energy(k, 0, t0 + ms(80)) / energy(k, t0 + ms(80), n)),
         "e80_250_db": db(seg(t0 + ms(80), t0 + ms(250)) / d),
-        "e500_plus_db": db(seg(t0 + ms(500), N) / d),
+        "e500_plus_db": db(seg(t0 + ms(500), n) / d),
         "low_minus_mid_ratio_db": low_ratio - late_ratio,
     }
 
@@ -705,35 +763,47 @@ def energy_20_100(y):
 
 
 # ---------------------------------------------------------------- 직접음 분해, 저역 ILD 보정, 재분할, 꼬리 감쇠
-DIRECT_NFFT = sfft.next_fast_len(N + 16384, True)  # 영위상 필터의 순환 겹침을 피하는 여유
-_DIRECT_F = np.fft.rfftfreq(DIRECT_NFFT, 1 / FS)
-_LP_250 = (1 - ramp(_DIRECT_F, 120, 250))[:, None]
-_HP_700 = ramp(_DIRECT_F, 400, 700)[:, None]
-_LP_150 = (1.0 - ramp(_DIRECT_F, 120.0, 150.0))[:, None]
-_LP_250_32, _HP_700_32, _LP_150_32 = (m.astype(np.float32) for m in (_LP_250, _HP_700, _LP_150))
+def _direct_nfft(n):
+    """길이 n 신호의 직접음 영위상 필터 FFT 크기."""
+    return LONG_IR.direct_nfft if n > STANDARD_IR.n_out else STANDARD_IR.direct_nfft
+
+
+@functools.lru_cache(maxsize=4)
+def _direct_masks(nfft):
+    """(250Hz 저역, 700Hz 고역, 150Hz 저역) float32 마스크 (빈, 1)."""
+    f = np.fft.rfftfreq(nfft, 1 / FS)
+    masks = (1 - ramp(f, 120, 250), ramp(f, 400, 700), 1.0 - ramp(f, 120.0, 150.0))
+    return tuple(m[:, None].astype(np.float32) for m in masks)
 
 
 def _zero_phase(spec, mask, n=N):
-    return sfft.irfft(spec * mask, DIRECT_NFFT, axis=0)[:n]
+    return sfft.irfft(spec * mask, _direct_nfft(n), axis=0)[:n]
 
 
-def split_direct(x, t0):
-    """반환: (dry, x - 저역(250Hz), (초기반사용 120Hz 위 성분, 그중 700Hz 위 성분))."""
-    X = sfft.rfft(x.astype(np.float32), DIRECT_NFFT, axis=0)
+def split_direct(x, t0, win=None):
+    """반환: (dry, x - 저역(250Hz), (초기반사용 120Hz 위 성분, 그중 700Hz 위 성분)).
+
+    중역 직접음 게이트는 t0+15ms(초기 창이 더 이르면 win.a)에서 끝난다.
+    """
+    n = len(x)
+    nfft = _direct_nfft(n)
+    lp250, hp700, lp150_mask = _direct_masks(nfft)
+    X = sfft.rfft(x.astype(np.float32), nfft, axis=0)
     # 세 영위상 필터를 6열 float32 역변환 한 번으로 푼다
-    bands = sfft.irfft(np.concatenate([X * _LP_250_32, X * _HP_700_32, X * _LP_150_32], axis=1), DIRECT_NFFT,
-                       axis=0, overwrite_x=True)[:N]
+    bands = sfft.irfft(np.concatenate([X * lp250, X * hp700, X * lp150_mask], axis=1), nfft,
+                       axis=0, overwrite_x=True)[:n]
     lp, hi, lp150 = (np.ascontiguousarray(bands[:, i:i + 2], np.float64) for i in (0, 2, 4))
     mid = x - lp - hi
 
     def gate(end_ms, stop_ms):
-        g = np.zeros(N)
+        g = np.zeros(n)
         a, b = t0 + ms(end_ms), t0 + ms(stop_ms)
         g[:a] = 1
         g[a:b] = 0.5 + 0.5 * np.cos(np.pi * np.arange(b - a) / (b - a))
         return g[:, None]
 
-    dry = lp + mid * gate(12, 15) + hi * gate(5, 7)
+    mid_b = 15.0 if win is None else min(15.0, win.a)
+    dry = lp + mid * gate(mid_b - 3.0, mid_b) + hi * gate(5, 7)
     dry[:t0 + ms(5)] = x[:t0 + ms(5)]  # 직접음 앞부분은 float64 원본 그대로 둔다
     return dry, x - lp, (x - lp150, hi)
 
@@ -772,8 +842,9 @@ def ild_fir_combined(low_gains_db, mid_gains_db):
     return s
 
 
-def apply_fir_zero_phase(x, fir, n=N):
-    """x의 앞 n샘플 결과. x는 n + ILD_M 이상이어야 뒤쪽이 정확하다."""
+def apply_fir_zero_phase(x, fir, n=None):
+    """x의 앞 n샘플(생략 시 전체) 결과. x는 n + ILD_M 이상이어야 뒤쪽이 정확하다."""
+    n = len(x) if n is None else n
     return fftconvolve(x[:n + ILD_M], fir, axes=0)[ILD_M:ILD_M + n]
 
 
@@ -843,7 +914,7 @@ def correct_low_ild(dry, t0, az, el, is_center, r_m):
     return info, np.array(gains, dtype=float)
 
 
-def ear_mid(sig, a=0, b=N):
+def ear_mid(sig, a=0, b=None):
     """500Hz~2kHz 귀별 에너지."""
     return np.sum(bp(sig, "mid")[a:b] ** 2, axis=0)
 
@@ -863,14 +934,17 @@ def side_ild(e, az):
     return db(e[i] / max(e[1 - i], 1e-30))
 
 
-def resplit_120(dry_ild, t0):
-    """120~150Hz 경계에서 다시 나눠 위쪽은 t0+15~45ms에 0으로 줄인다."""
+def resplit_120(dry_ild, t0, win=None):
+    """120~150Hz 경계에서 다시 나눠 위쪽은 t0+15~45ms(초기 창이 더 일찍 끝나면 win.b)에 0으로 줄인다."""
     # t0+15ms 뒤의 저역 분리만 float32로 구한다. 앞부분은 아래에서 원본 값을 그대로 둔다
-    spec = sfft.rfft(dry_ild.astype(np.float32), DIRECT_NFFT, axis=0)
-    spec *= _LP_150_32
-    lo120 = sfft.irfft(spec, DIRECT_NFFT, axis=0, overwrite_x=True)[:N]
+    n = len(dry_ild)
+    nfft = _direct_nfft(n)
+    spec = sfft.rfft(dry_ild.astype(np.float32), nfft, axis=0)
+    spec *= _direct_masks(nfft)[2]
+    lo120 = sfft.irfft(spec, nfft, axis=0, overwrite_x=True)[:n]
     up120 = dry_ild - lo120
-    dry_re = lo120 + up120 * gate_cosine(t0, 15.0, 45.0)
+    stop_ms = 45.0 if win is None else min(45.0, win.b)
+    dry_re = lo120 + up120 * gate_cosine(t0, 15.0, stop_ms, n)
     dry_re[:t0 + ms(15)] = dry_ild[:t0 + ms(15)]
     return dry_re
 
@@ -899,7 +973,7 @@ def damp_lp_tail(c, dry_re, dry_ild, orig_pair, t0, e_orig=None):
     if np.isfinite(t_orig) and t_orig <= LP_T_LIMIT:
         return record(dry_re.copy(), 0.0, t_orig, t_orig)
 
-    cum_t = np.cumsum(ramp((np.arange(N) - t0) / FS, 0.120, 0.140)) / FS  # t0+120ms까지 정확히 0
+    cum_t = np.cumsum(ramp((np.arange(len(dry_re)) - t0) / FS, 0.120, 0.140)) / FS  # t0+120ms까지 정확히 0
     band = _bins_20_100(NFFT_AN)
     spec_re = sfft.rfft(dry_re.astype(np.float32), NFFT_AN, axis=0)[band]
     e_orig = energy_20_100(orig_pair) if e_orig is None else e_orig
@@ -997,37 +1071,45 @@ def fit_weights(kernels, target, plan):
 
 
 # ---------------------------------------------------------------- 후기 잔향: 원시 잡음과 크기, 위상차 동시 투영
-_STAT_F = np.fft.rfftfreq(STAT_N, 1 / FS)
-# shelf_hp의 영위상 셸프 마스크(원형 주기의 주파수 격자)
-_SHELF_LOW = (1.0 - ramp(_STAT_F, 180.0, 280.0, log=True)) * ramp(_STAT_F, 120.0, 150.0)
-_SHELF_MAIN = ramp(_STAT_F, 180.0, 280.0, log=True)
+@functools.lru_cache(maxsize=4)
+def _stat_tables(stat_n):
+    """(f, shelf_low, shelf_main, mid_slice, mid_w). 원형 주기 stat_n의 주파수 격자에서 만든다.
+
+    shelf_*는 shelf_hp의 영위상 셸프 마스크, mid_*는 main의 500Hz~2kHz 정상 상태 전력을 Parseval로 구하는
+    구간(200~4000Hz)과 |H_mid|^4다.
+    """
+    f = np.fft.rfftfreq(stat_n, 1 / FS)
+    shelf_low = (1.0 - ramp(f, 180.0, 280.0, log=True)) * ramp(f, 120.0, 150.0)
+    shelf_main = ramp(f, 180.0, 280.0, log=True)
+    mid = slice(int(np.searchsorted(f, 200.0)), int(np.searchsorted(f, 4000.0, "right")))
+    mid_w = np.abs(sosfreqz(SOS["mid"], worN=f[mid], fs=FS)[1]) ** 4
+    return f, shelf_low, shelf_main, mid, mid_w
 
 
 @functools.lru_cache(maxsize=None)
-def _hp_response(fc):
-    return sosfreqz(_hp_sos(fc), worN=_STAT_F, fs=FS)[1]
+def _hp_response(stat_n, fc):
+    return sosfreqz(_hp_sos(fc), worN=_stat_tables(stat_n)[0], fs=FS)[1]
 
 
 @functools.lru_cache(maxsize=16)
-def _shelf_masks(hpf, fir_bytes):
+def _shelf_masks(stat_n, hpf, fir_bytes):
     """(main, low) 마스크에 HPF와 EQ 응답을 곱한 값(complex64). fir_bytes는 float64 FIR의 바이트열(선택)이다."""
-    response = _hp_response(hpf)
+    response = _hp_response(stat_n, hpf)
     if fir_bytes is not None:
-        response = response * sfft.rfft(np.frombuffer(fir_bytes), STAT_N)
-    return (_SHELF_MAIN * response).astype(np.complex64), (_SHELF_LOW * response).astype(np.complex64)
+        response = response * sfft.rfft(np.frombuffer(fir_bytes), stat_n)
+    _, shelf_low, shelf_main, _, _ = _stat_tables(stat_n)
+    return (shelf_main * response).astype(np.complex64), (shelf_low * response).astype(np.complex64)
 
 
-def _periodic(y):
-    """주기 STAT_N의 신호 (2, STAT_N) -> (N, 2) float64. 끝의 N - STAT_N 샘플은 주기 연장이다."""
-    out = np.empty((N, 2))
-    out[:STAT_N] = y.T
-    out[STAT_N:] = y[:, :N - STAT_N].T
+def _periodic(y, n_out=N):
+    """원형 신호 (2, stat_n) -> (n_out, 2) float64. stat_n을 넘는 끝부분은 주기 연장이다."""
+    stat_n = y.shape[1]
+    if n_out <= stat_n:
+        return np.ascontiguousarray(y[:, :n_out].T, dtype=np.float64)
+    out = np.empty((n_out, 2))
+    out[:stat_n] = y.T
+    out[stat_n:] = y[:, :n_out - stat_n].T
     return out
-
-
-# main의 500Hz~2kHz 정상 상태 전력을 Parseval로 구하는 구간(200~4000Hz)과 |H_mid|^4
-_STAT_MID = slice(int(np.searchsorted(_STAT_F, 200.0)), int(np.searchsorted(_STAT_F, 4000.0, "right")))
-_STAT_MID_W = np.abs(sosfreqz(SOS["mid"], worN=_STAT_F[_STAT_MID], fs=FS)[1]) ** 4
 
 
 # ---------------------------------------------------------------- 고역 감쇠(freq_decay): 영위상 상보 대역별 포락선 차분
@@ -1042,9 +1124,9 @@ def _decay_masks(f):
     return np.stack([1.0 - r24, r24 * (1.0 - r48), r48 * (1.0 - r816), r816])
 
 
-@functools.lru_cache(maxsize=1)
-def _stat_decay_masks():
-    return tuple(m.astype(np.float32) for m in _decay_masks(_STAT_F)[1:])
+@functools.lru_cache(maxsize=4)
+def _stat_decay_masks(stat_n):
+    return tuple(m.astype(np.float32) for m in _decay_masks(_stat_tables(stat_n)[0])[1:])
 
 
 def _band_amplitudes(t_s, cfg):
@@ -1056,9 +1138,10 @@ def _band_amplitudes(t_s, cfg):
 @functools.lru_cache(maxsize=64)
 def _late_delta_envelopes(t0, cfg):
     """(start, 4/8/16kHz의 (e_k - e0) * 페이드). start 앞은 e_k == e0이다. 캐시된 배열이므로 고치지 말 것."""
+    spec = ir_spec(cfg)
     start = t0 + ms(max(0.0, cfg.plateau_ms - 20.0))
-    e = _band_amplitudes((np.arange(start, FADE_B) - t0) / FS, cfg)
-    tail = fin_of(t0, cfg.window)[start:FADE_B, 0] * FADE[start:FADE_B, 0]
+    e = _band_amplitudes((np.arange(start, spec.fade_b) - t0) / FS, cfg)
+    tail = fin_of(t0, cfg.window, spec.n_out)[start:spec.fade_b, 0] * out_fade(spec)[start:spec.fade_b, 0]
     return (start, *(((e[k] - e[0]) * tail).astype(np.float32) for k in (1, 2, 3)))
 
 
@@ -1087,7 +1170,7 @@ def build_freq_decay_tables(projector, cfg, trans):
         rho = np.where(es[0] ** 2 > 1e-30, (power @ (w / w.sum())) / e0sq, 1.0)
         oct_rho[fo] = np.interp(samples, knots, rho)
 
-    t2 = np.arange(0, FADE_B, ms(2)) / FS
+    t2 = np.arange(0, ir_spec(cfg).fade_b, ms(2)) / FS
     p_late = np.interp(t2, trans["t"], trans["P_late"])
     es = _band_amplitudes(t2, cfg)
     ratio = (es[1:] - es[0]) / np.maximum(es[0], 1e-15)  # amp / e0 - 1 = sum M_k (e_k / e0 - 1)
@@ -1105,7 +1188,8 @@ def build_freq_decay_tables(projector, cfg, trans):
 class Projector:
     """1/3옥타브 크기 목표와 IC 목표. 창 길이별 표는 한 번만 만든다."""
 
-    def __init__(self, target):
+    def __init__(self, target, stat_n=STAT_N):
+        self.stat_n = stat_n
         bw = AN_C * (2 ** (1 / 6) - 2 ** (-1 / 6))
         sc = np.sqrt(np.mean(target[0] / bw + target[1] / bw) / 2)
         self.mag_l = np.sqrt(target[0] / bw) / sc
@@ -1124,18 +1208,18 @@ class Projector:
             used = np.array([i1 > i0 for i0, i1 in bins])
             mag_lr = np.stack([ml, mr])[:, None, :]
             window = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(n) / n)).astype(np.float32)
-            plan = warp_plan([b for b in bins if b[1] > b[0]], STAT_N // (n // 4), len(f), BRENT_MAX)
+            plan = warp_plan([b for b in bins if b[1] > b[0]], stat_n // (n // 4), len(f), BRENT_MAX)
             self.tables[n] = (window, mag_lr, plan, used)
 
     def one_window(self, s, n, ic_cmd):
-        """s: (2, STAT_N) float32."""
+        """s: (2, self.stat_n) float32."""
         window, mag_lr, plan, used = self.tables[n]
         Z = stft_circular(s, window, n // 4)
         warp_phase(Z, mag_lr, plan, ic_cmd[used])
         return istft_circular(Z, window, n // 4)
 
     def project(self, comb):
-        """comb: (2, STAT_N). 반환: (정상 상태 신호의 스펙트럼 (2, STAT_N // 2 + 1), 기록).
+        """comb: (2, self.stat_n). 반환: (정상 상태 신호의 스펙트럼 (2, self.stat_n // 2 + 1), 기록).
 
         IC 오차가 첫 회에 0.03 이하거나 2회째에 0.075 이하면 끝내고, 아니면 3회째를 실행한다.
         결과는 판정한 반복 중 (IC 오차 > 0.075, 리플)이 가장 작은 것이다.
@@ -1296,10 +1380,10 @@ def shifted_original_early(p, t0, ap_seed, flatten_beta, base_seed, idx, ceiling
 
     idx는 시드 번호, ceiling이 참이면 천장 방식(ceil), 아니면 지상 방식(shift)으로 배치한다.
     """
-    sources = early_sources(split_direct(p, t0)[2], t0, win)
+    sources = early_sources(split_direct(p, t0, win)[2], t0, win)
     er, aux = _shifted_early(sources, t0, ap_seed, flatten_beta, base_seed, idx, ceiling, hpf, win, {})
     noap, info = finish_early(aux)
-    pad = np.zeros((N - len(er), 2))
+    pad = np.zeros((len(p) - len(er), 2))
     return np.concatenate([er, pad]), np.concatenate([noap, pad]), info
 
 
@@ -1372,7 +1456,7 @@ def flatten_early_e1_common(early_env, t0, win, autocorr_goal_fn):
     cur = ref
     dev = common_spectrum_dev(cur)
     first_rip = now_rip = float(np.std(dev))
-    first_ac = now_ac = early_autocorr_max(cur, t0)
+    first_ac = now_ac = early_autocorr_max(cur, t0, win=win)
     iters = 0
     while iters < E1_ITERS:
         rip_ok = now_rip <= E1_RIPPLE_GOAL
@@ -1384,7 +1468,7 @@ def flatten_early_e1_common(early_env, t0, win, autocorr_goal_fn):
         cand = e1_apply(ref, gain_of(cand_corr), mask)
         cand_dev = common_spectrum_dev(cand)
         cand_rip = float(np.std(cand_dev))
-        cand_ac = early_autocorr_max(cand, t0)
+        cand_ac = early_autocorr_max(cand, t0, win=win)
         if now_rip <= E1_RIPPLE_PASS and cand_rip > E1_RIPPLE_PASS:
             break
         if cand_rip >= now_rip and cand_ac >= now_ac:
@@ -1451,16 +1535,21 @@ def _noise_spectrum(base_seed, k, idx):
     return spec
 
 
+def control_ms(win):
+    """자기상관/상호상관이 보는 t0부터의 길이. 창이 100ms를 넘을 때만 늘린다."""
+    return 100.0 if win is None else max(100.0, win.full_end)
+
+
 def early_controls(basis, idx, base_seed, start_k, stop_k, win):
     """sig와 1/3옥타브 평활 스펙트럼, 4ms 시간 포락선이 같은 독립 난수 start_k <= k < stop_k.
 
-    반환: (개수, t0부터 100ms, 2).
+    반환: (개수, t0부터 control_ms(win), 2).
     """
     n, mag, env = basis
     spec = np.stack([_noise_spectrum(base_seed, k, idx) for k in range(start_k, stop_k)])
     s = sfft.irfft(spec * mag.astype(np.float32), CONTROL_NFFT, axis=1)[:, :n].astype(np.float64)
     s /= np.sqrt(np.mean(s ** 2, axis=1, keepdims=True)) + 1e-30
-    out = np.zeros((stop_k - start_k, ms(100), 2))
+    out = np.zeros((stop_k - start_k, ms(control_ms(win)), 2))
     out[:, ms(win.a):ms(win.full_end)] = s * env
     return out
 
@@ -1497,13 +1586,13 @@ def early_autocorr_batch(controls):
     return _autocorr_columns(_stacked(controls)).reshape(len(controls), 2).max(axis=1)
 
 
-def early_autocorr_max(sig, t0, already_sliced=False):
+def early_autocorr_max(sig, t0, already_sliced=False, win=None):
     """500Hz~4kHz, 지연 3~25ms 정규화 자기상관의 최대 절댓값(양귀 중 큰 값)."""
-    return float(np.max(_autocorr_columns(sig if already_sliced else sig[t0:t0 + ms(100)])))
+    return float(np.max(_autocorr_columns(sig if already_sliced else sig[t0:t0 + ms(control_ms(win))])))
 
 
 def _xcorr_columns(a, x, win):
-    """a: (창, 열)의 직접음, x: (100ms, 열)의 초기반사. 열별 정규화 상호상관 최댓값.
+    """a: (창, 열)의 직접음, x: (control_ms, 열)의 초기반사. 열별 정규화 상호상관 최댓값.
 
     내적은 FFT 상관으로, 창 에너지는 누적합으로 구한다.
     """
@@ -1530,7 +1619,7 @@ def early_xcorr_max(dry_f_full, sig, t0, win, already_sliced=False):
     dry_f_full은 직접음 시작부터 거른 배열이어야 한다(시작 경계 오차 방지).
     """
     a = dry_f_full[t0 + ms(5):t0 + ms(15)]
-    return float(np.max(_xcorr_columns(a, sig if already_sliced else sig[t0:t0 + ms(100)], win)))
+    return float(np.max(_xcorr_columns(a, sig if already_sliced else sig[t0:t0 + ms(control_ms(win))], win)))
 
 
 # ---------------------------------------------------------------- 전이 이론(기본 창에서 40~58ms)
@@ -1542,9 +1631,10 @@ def solve_transition(early_db, tail_db, cfg):
 @functools.lru_cache(maxsize=16)
 def _solve_transition(early_db, tail_db, cfg):
     win = cfg.window
-    L = N - T0_REF
+    spec = ir_spec(cfg)
+    L = spec.n_out - T0_REF
     t_s = np.arange(L) / FS
-    fade_t = FADE[T0_REF:, 0]
+    fade_t = out_fade(spec)[T0_REF:, 0]
     gate_t = ramp(t_s * 1000.0, win.a, win.a + GATE_FADE_MS)
     fin_t = np.sin(np.pi / 2.0 * np.clip((t_s * 1000.0 - win.fin_a) / (win.fin_b - win.fin_a), 0.0, 1.0))
     P_late_norm = (10.0 ** (np.maximum(envelope_db_for(t_s, cfg), -300.0) / 10.0)) * (fin_t ** 2) * (gate_t ** 2) * (fade_t ** 2)
@@ -1588,7 +1678,8 @@ def _solve_transition(early_db, tail_db, cfg):
         raise RuntimeError(
             f"전이 비율 풀이 실패: early_db={early_db}, late_db={tail_db}, plateau_ms={cfg.plateau_ms}, "
             f"decay_t={cfg.decay_t}, 잔차 {err} dB. 이 조합은 {win.a}~{win.b}ms와 {win.b}ms+ 목표를 동시에 만족할 수 없습니다. "
-            "권장 범위: early_db -7~-3, late_db -10~-4, plateau_ms 150~250, decay_t 0.5~1.0")
+            "권장 범위: early_db -7~-3, late_db -10~-4, plateau_ms 150~250, decay_t 0.5~1.0. "
+            "early_db와 late_db의 차이를 줄이거나(예: early_db >= late_db - 14) 잔향 시간을 조절해 보세요")
 
     target, late, early = curves(v, L)
     total = early + late
@@ -1609,6 +1700,21 @@ def _solve_transition(early_db, tail_db, cfg):
         "early_20_50_ref": float(np.sum(amp[ms(win.a):ms(win.b)] ** 2)),
         "t": t_s, "env_early_amp": amp, "P_target": target, "P_late": late,
     }
+
+
+def late_eff_len_s(cfg, trans):
+    """초기 창 뒤 400ms까지 후기 밀도의 유효 길이(s). 짧을수록 리플과 구간 비의 통계 요동이 크다."""
+    p = trans["P_late"][ms(cfg.window.late_eval_a):ms(400)]
+    return float(np.sum(p) ** 2 / max(np.sum(p ** 2), 1e-30) / FS)
+
+
+def ground_expected_dev(cfg, eq_info, trans):
+    """의도한 감쇠(공기 흡수, 고역 감쇠)가 지상 평균 출력의 mid_rel 스펙트럼에 만드는 편차(dB, EQ_C).
+
+    Renderer.expected_dev가 EQ의 _ground_mean과 같은 식으로 구해 eq_info에 담는다(is_extended일 때만).
+    """
+    value = eq_info.get("expected_dev_db")
+    return np.zeros(len(EQ_C)) if value is None else np.asarray(value, dtype=np.float64)
 
 
 # ---------------------------------------------------------------- 음색 EQ
@@ -1699,21 +1805,26 @@ def _head_lengths(t0, win):
 class DryBasis:
     """직접음에서 나오는 캘리브레이션 자료. dry가 바뀌면 다시 만든다."""
 
-    def __init__(self, dry, t0, win):
-        self.f = dry * FADE
+    def __init__(self, dry, t0, win, spec=STANDARD_IR, exact_tail=False):
+        self.f = dry * out_fade(spec)
+        # b ms 뒤의 직접음 에너지. 전체에서 앞부분을 빼면 작은 값이 상쇄 오차에 묻혀 직접 잰다
+        self.tail_energy = None
+        if exact_tail:
+            lo = t0 + ms(win.b)
+            self.tail_energy = {key: float(np.sum(bp(self.f, key)[lo:] ** 2)) for key in ("mid", "low")}
         hm, hl = _head_lengths(t0, win)
         self.head = {"mid": bp(self.f[:hm], "mid"), "low": bp(self.f[:hl], "low")}
         self.X = sfft.rfft(self.f, NFFT_AN, axis=0)
         self.self_total = {k: _cross(self.X, self.X, k) for k in ("mid", "low")}
         self.lo = max(0, t0 + ms(win.a) - ms(35))
-        self.hi = min(N, t0 + ms(win.b) + ms(35))
+        self.hi = min(spec.n_out, t0 + ms(win.b) + ms(35))
         self.peak = bp(dry[self.lo:self.hi], "peak")
 
 
 @functools.lru_cache(maxsize=64)
 def _late_window(t0, cfg):
-    """late_mask * FADE. 캐시된 배열이므로 고치지 말 것."""
-    return late_mask(t0, cfg) * FADE
+    """late_mask * 출력 페이드. 캐시된 배열이므로 고치지 말 것."""
+    return late_mask(t0, cfg) * out_fade(ir_spec(cfg))
 
 
 class LateBasis:
@@ -1721,21 +1832,23 @@ class LateBasis:
 
     def __init__(self, main, low, t0, cfg, delta_info=None):
         self.main, self.low = main, low
-        window, used = _late_window(t0, cfg), slice(t0, FADE_B)  # 밖은 0이다
-        self.m, self.l = np.zeros((N, 2)), np.zeros((N, 2))
+        spec = ir_spec(cfg)
+        fade_b = spec.fade_b
+        window, used = _late_window(t0, cfg), slice(t0, fade_b)  # 밖은 0이다
+        self.m, self.l = np.zeros((spec.n_out, 2)), np.zeros((spec.n_out, 2))
         np.multiply(main[used], window[used], out=self.m[used])
         np.multiply(low[used], window[used], out=self.l[used])
         if delta_info is not None:  # 고역 감쇠 차분(main 성분에만 있다)
             start, delta = delta_info
-            self.m[start:FADE_B] += delta
+            self.m[start:fade_b] += delta
         hm, hl = _head_lengths(t0, cfg.window)
         self.head = {}
         for key, end in (("mid", hm), ("low", hl)):
             f = bp(np.concatenate([self.m[:end], self.l[:end]], axis=1), key)
             self.head[key] = (f[:, :2], f[:, 2:])
         # 교차항과 스펙트럼용이라 float32(-140dB)로 충분하다. 직접음(DryBasis.X)은 상쇄 때문에 float64를 쓴다
-        both = np.empty((FADE_B, 4), np.float32)
-        both[:, :2], both[:, 2:] = self.m[:FADE_B], self.l[:FADE_B]
+        both = np.empty((fade_b, 4), np.float32)
+        both[:, :2], both[:, 2:] = self.m[:fade_b], self.l[:fade_b]
         spec = sfft.rfft(both, NFFT_AN, axis=0)
         self.Xm, self.Xl = spec[:, :2], spec[:, 2:]
         self.total = {k: (_cross(self.Xm, self.Xm, k), _cross(self.Xm, self.Xl, k), _cross(self.Xl, self.Xl, k))
@@ -1759,7 +1872,7 @@ class LateBasis:
 
 
 def _gram(dry, late, early_head, key, lo, hi):
-    """[lo, N) 구간의 4x4 Gram(양귀 평균). 순서는 dry, early, main, low. hi가 있으면 [lo, hi)."""
+    """[lo, 끝) 구간의 4x4 Gram(양귀 평균). 순서는 dry, early, main, low. hi가 있으면 [lo, hi)."""
     F = (dry.head[key], early_head, *late.head[key])
     if hi is not None:
         M = np.stack([f[lo:hi].ravel() for f in F])
@@ -1777,6 +1890,8 @@ def _gram(dry, late, early_head, key, lo, hi):
             G[i, j] = G[j, i] = (float(np.sum(totals[i, j])) - head[a, b]) / 2
     # early는 앞부분 밖이 0이다
     G[1, :] = G[:, 1] = (np.stack([f[lo:n].ravel() for f in F]) @ F[1][lo:n].ravel()) / 2
+    if dry.tail_energy is not None:
+        G[0, 0] = dry.tail_energy[key] / 2
     return G
 
 
@@ -1784,8 +1899,12 @@ def _quad(G, a):
     return float(a @ G @ a)
 
 
-def _solve_gains(grams, targets, start, g_e_max):
-    """양의 해 (g_e, g_l, g_lo)를 좌표별 2차 방정식 반복으로 푼다. 양의 해가 없으면 None."""
+def _solve_gains(grams, targets, start, g_e_max, allow_low_clamp=False):
+    """양의 해 (g_e, g_l, g_lo)를 좌표별 2차 방정식 반복으로 푼다. 반환: (이득, low_clamped). 양의 해가 없으면 None.
+
+    allow_low_clamp면 저역만은 양의 해가 없을 때 목표에 가장 가까운 0 이상의 이득에 고정한다.
+    """
+    low_clamped = False
     a = np.array([1.0, *start])
     for _ in range(60):
         moved = 0.0
@@ -1793,18 +1912,21 @@ def _solve_gains(grams, targets, start, g_e_max):
             old, a[i] = a[i], 0.0
             A, B, C = G[i, i], float(G[i] @ a), _quad(G, a) - want
             disc = B * B - A * C
-            if not (A > 0 and disc >= 0):
-                return None
-            x = (-B + np.sqrt(disc)) / A
-            if not x > 0:
-                return None
+            x = (-B + np.sqrt(disc)) / A if A > 0 and disc >= 0 else None
+            solved = x is not None and x > 0
+            if not solved:
+                if not (allow_low_clamp and i == 3 and A > 0):
+                    return None
+                x = max(0.0, -B / A)
+            if i == 3:
+                low_clamped = not solved
             if i == 1:
                 x = min(x, g_e_max)
             a[i] = x
-            moved = max(moved, abs(x - old) / x)
+            moved = max(moved, abs(x - old) / max(x, 1e-30))
         if moved < 1e-7:
             break
-    return a[1:]
+    return a[1:], low_clamped
 
 
 def limit_gain(dry_peak, syn, a, b, dref, peak, syn_peak=None):
@@ -1897,10 +2019,12 @@ def late_early_head(early, key, end):
     return bp(padded, key)
 
 
-def calibrate(dry, early, late, t0, tg, D, Dlo, dref, trans, win, peak=PEAK_20_50, abort_lim_db=None, cache=None):
+def calibrate(dry, early, late, t0, tg, D, Dlo, dref, trans, win, peak=PEAK_20_50, abort_lim_db=None, cache=None,
+              allow_low_clamp=False):
     """합산 출력 기준으로 초기(a~b ms), b ms+, 저역 이득을 맞춘다(기본 a=20, b=50).
 
     dry는 DryBasis, early는 앞부분 배열, late는 LateBasis다. cache는 이 early에만 쓰는 dict(선택)다.
+    allow_low_clamp면 저역 목표가 물리 하한보다 낮을 때 저역 이득을 고정하고 저역 오차를 수렴 판정에서 뺀다.
     반환: ((g_e, g_l, g_lo), 리미터 이득(구간 [dry.lo, dry.hi)), 기록).
     """
     Te, Tt = tg["E"] * D, tg["T_tail"] * D
@@ -1967,22 +2091,27 @@ def calibrate(dry, early, late, t0, tg, D, Dlo, dref, trans, win, peak=PEAK_20_5
     def overloaded(g, values):
         return abort_lim_db is not None and reduction(g, values) > abort_lim_db
 
+    low_clamped = False  # 채택한 마지막 풀이의 상태
+
     def ok(values):
         return (max(abs(db(values[0] / Te)), abs(db(values[1] / Tt))) < 0.03
-                and abs(db(values[2] / Tlo)) < 0.15)
+                and (low_clamped or abs(db(values[2] / Tlo)) < 0.15))
 
-    g = _solve_gains(grams, targets, start, g_e_max)
-    g = np.array(start if g is None else g)
+    solved = _solve_gains(grams, targets, start, g_e_max, allow_low_clamp)
+    if solved is None:
+        g = np.array(start)
+    else:
+        g, low_clamped = np.array(solved[0]), solved[1]
     converged, iterations = False, 0
     total, peak_db, values = limited(g)
     aborted = overloaded(g, values)
     while not aborted and iterations < 4 and not ok(values):
         skip_low = abs(db(values[2] / _quad(grams[2], np.array([1.0, *g])))) < 0.05
         G = _limited_grams(grams, dry, late, early, heads, total, t0, win, skip_low)  # 다시 풀 때만 4x4를 만든다
-        solved = _solve_gains(G, targets, g, g_e_max)
+        solved = _solve_gains(G, targets, g, g_e_max, allow_low_clamp)
         if solved is None:
             break
-        g = solved
+        g, low_clamped = solved
         total, peak_db, values = limited(g)
         iterations += 1
         aborted = overloaded(g, values)
@@ -1997,6 +2126,7 @@ def calibrate(dry, early, late, t0, tg, D, Dlo, dref, trans, win, peak=PEAK_20_5
         for _ in range(4 if abort_lim_db is not None else 12):  # 비최종 후보는 짧게 맞춘다
             new = np.array([min(g_e * step(Te, values[0], g_e ** 2 * grams[0][1, 1]) ** 0.7, g_e_max),
                             g_l * step(Tt, values[1], g_l ** 2 * grams[1][2, 2]) ** 0.7,
+                            g_lo if low_clamped else
                             g_lo * step(Tlo, values[2], g_lo ** 2 * grams[2][3, 3]) ** 0.7])
             moved = np.max(np.abs(new - g) / (g + 1e-30))
             if moved < 5e-4:
@@ -2020,6 +2150,7 @@ def calibrate(dry, early, late, t0, tg, D, Dlo, dref, trans, win, peak=PEAK_20_5
         "gain_early": g_e, "gain_late": g_l, "gain_low": g_lo,
         "converged": bool(converged), "iterations": iterations,
         "err_20_50_db": db(Ae / Te), "err_50_plus_db": db(At / Tt), "err_low_db": db(Alo / Tlo),
+        "low_clamped": bool(low_clamped),
         "limiter_reduction_db": reduction((g_e, g_l, g_lo), values), "aborted": bool(aborted),
         "truncated": bool(truncated),
         "peak_20_50_db": peak_db,
@@ -2087,6 +2218,7 @@ class Synth:
         self.cfg, self.plan, self.early_modes = cfg, plan, early_modes
         self.log = progress if progress is not None else (lambda message: None)
         self.pool = Pool(1) if pool is None else pool
+        self.spec = ir_spec(cfg)
         self.trans_base = solve_transition(cfg.early_db, cfg.late_db, cfg)  # 시드 점수용 후기 이론
         r_m = acoustics.estimate_room(cfg)["distance_m"]  # 저역 ILD 목표의 음원 거리
         active = plan.active
@@ -2097,7 +2229,7 @@ class Synth:
         def prepare_channel(c):
             t0 = t0s[c]
             pair = np.ascontiguousarray(plan.pair(x, c))
-            dry_raw, xhp, parts = split_direct(pair, t0)
+            dry_raw, xhp, parts = split_direct(pair, t0, cfg.window)
             ild_info, low_gains = correct_low_ild(dry_raw, t0, plan.az[c], plan.el[c], plan.is_center(c), r_m)
             state = self._dry_state(c, dry_raw, low_gains, np.zeros(2), pair)
             return {"dry_raw": dry_raw, "kernel": kernel_of(xhp, t0),  # 원본에서 뽑으므로 dry 갱신 뒤에도 그대로
@@ -2122,7 +2254,7 @@ class Synth:
         target, self.target_mode = self.make_target({c: prepared[c]["target"] for c in active})
         self.target = target
         self.w, self.winfo = fit_weights(self.kernels, target, plan)
-        self.projector = Projector(target)
+        self.projector = Projector(target, self.spec.stat_n)
         self.oct_rho, self.r_eq = build_freq_decay_tables(self.projector, cfg, self.trans_base)
         self._prepare_raw()
         self._early, self._early_cache = {}, {c: {} for c in active}
@@ -2135,8 +2267,8 @@ class Synth:
         self.low_repr, self.low_repr_mode, self.low_repr_estimate = LOW_REPR, "default", None
 
     # ---- 직접음
-    def _fir_direct(self, dry_raw, low_gains, mid_gains, n=N):
-        """dry_raw에 저역+중역 합산 FIR을 한 번 적용한 앞 n샘플."""
+    def _fir_direct(self, dry_raw, low_gains, mid_gains, n=None):
+        """dry_raw에 저역+중역 합산 FIR을 한 번 적용한 앞 n샘플(생략 시 전체)."""
         if not (np.any(low_gains) or np.any(mid_gains)):
             return dry_raw[:n]
         return apply_fir_zero_phase(dry_raw, ild_fir_combined(low_gains, mid_gains), n)
@@ -2145,14 +2277,14 @@ class Synth:
         """합산 FIR -> 120Hz 재분할 -> 꼬리 감쇠 -> 기준 에너지."""
         t0 = self.t0s[c]
         dry_ild = self._fir_direct(dry_raw, low_gains, mid_gains)
-        dry_re = resplit_120(dry_ild, t0)
+        dry_re = resplit_120(dry_ild, t0, self.cfg.window)
         if c not in self._orig_20_100:
             self._orig_20_100[c] = energy_20_100(pair)
         dry, info = damp_lp_tail(c, dry_re, dry_ild, pair, t0, self._orig_20_100[c])
         head = dry[:t0 + ms(320)]
         return {"dry": dry, "lp_info": info, "D": energy(bp(head, "mid"), 0, t0 + ms(5)),
-                "Dlo": energy(bp(head, "low"), 0, t0 + ms(15)), "dref": energy(bp(head, "peak"), 0, t0 + ms(5)),
-                "basis": DryBasis(dry, t0, self.cfg.window)}
+                "Dlo": energy(bp(head, "low"), 0, t0 + ms(min(15.0, self.cfg.window.a))), "dref": energy(bp(head, "peak"), 0, t0 + ms(5)),
+                "basis": DryBasis(dry, t0, self.cfg.window, self.spec, exact_tail=self.cfg.is_extended)}
 
     def _set_dry(self, c, state):
         self.dry[c], self.lp_info[c] = state["dry"], state["lp_info"]
@@ -2249,11 +2381,11 @@ class Synth:
         """HRTF 합산(280Hz 위)과 확산 상관 저역을 더한 잡음의 주파수별 2x2 공분산을 촐레스키 분해한다."""
         active = self.plan.active
         K = np.stack([self.kernels[c] for c in active], 1) * np.sqrt(self.w)[None, :, None]  # (탭, 버스, 귀)
-        KF = sfft.rfft(K.astype(np.float32), STAT_N, axis=0)
+        KF = sfft.rfft(K.astype(np.float32), self.spec.stat_n, axis=0)
         a = np.sum(np.abs(KF[:, :, 0]) ** 2, axis=1)
         c = np.sum(np.abs(KF[:, :, 1]) ** 2, axis=1)
         b = np.sum(KF[:, :, 0] * np.conj(KF[:, :, 1]), axis=1)
-        f = _STAT_F
+        f = _stat_tables(self.spec.stat_n)[0]
         ic = np.sinc(2 * f * 0.18 / 343)  # 확산음장 IC, d=0.18m
         r = ramp(f, 180, 280, log=True)
         low = (1 - r) * ramp(f, 120, 150)
@@ -2269,14 +2401,14 @@ class Synth:
         self._chol = (l00.astype(np.float32), l10.astype(np.complex64), l11.astype(np.float32))
 
     def raw_comb(self, c, seed):
-        """투영 전 원형 신호 (2, STAT_N)."""
+        """투영 전 원형 신호 (2, stat_n)."""
         l00, l10, l11 = self._chol
         rng = np.random.default_rng([self.cfg.base_seed, seed, 1, self.plan.seed_id[c]])
         g = rng.standard_normal((2, 2, len(l00)), dtype=np.float32)
         z0 = np.empty(len(l00), np.complex64)
         z1 = np.empty(len(l00), np.complex64)
         z0.real, z0.imag, z1.real, z1.imag = g[0, 0], g[0, 1], g[1, 0], g[1, 1]
-        return sfft.irfft(np.stack([l00 * z0, l10 * z0 + l11 * z1]), STAT_N)
+        return sfft.irfft(np.stack([l00 * z0, l10 * z0 + l11 * z1]), self.spec.stat_n)
 
     def _project(self, c, seed):
         """(정상 상태 스펙트럼, 투영 기록). 공유 상태를 바꾸지 않아 스레드에서 불러도 된다."""
@@ -2290,45 +2422,51 @@ class Synth:
             self.proj_info[f"{c}:{seed}"] = info
 
     def shelf_hp(self, c, spec, fir=None, hpf=None):
-        """동상 영위상 셸프(진폭 상보) 분해, HPF, EQ를 주파수 영역에서 곱하고 정규화한다. 반환: (main, low) (N, 2).
+        """동상 영위상 셸프(진폭 상보) 분해, HPF, EQ를 주파수 영역에서 곱하고 정규화한다. 반환: (main, low) (n_out, 2).
 
         main의 500Hz~2kHz 정상 상태 전력(샘플당, 두 귀 평균)을 1로 맞추고 low에도 같은 배율을 쓴다.
-        전력은 주기 STAT_N 전체의 Parseval 합이다. 두 귀 평균이라 2(양의 주파수)와 1/2가 상쇄된다.
+        전력은 주기 stat_n 전체의 Parseval 합이다. 두 귀 평균이라 2(양의 주파수)와 1/2가 상쇄된다.
         """
-        main, low = _shelf_masks(self.plan.hpf(c) if hpf is None else hpf, None if fir is None else fir.tobytes())
+        stat_n, n_out = self.spec.stat_n, self.spec.n_out
+        main, low = _shelf_masks(stat_n, self.plan.hpf(c) if hpf is None else hpf,
+                                 None if fir is None else fir.tobytes())
+        _, _, _, mid_slice, mid_w = _stat_tables(stat_n)
         spec = spec.astype(np.complex64, copy=False)
         both = np.empty((4, spec.shape[1]), np.complex64)
         np.multiply(spec, main, out=both[:2])
         np.multiply(spec, low, out=both[2:])
-        mid = both[:2, _STAT_MID]
-        dens = float(np.sum((mid.real * mid.real + mid.imag * mid.imag) * _STAT_MID_W)) / STAT_N ** 2
+        mid = both[:2, mid_slice]
+        dens = float(np.sum((mid.real * mid.real + mid.imag * mid.imag) * mid_w)) / stat_n ** 2
         both *= np.float32(1.0 / np.sqrt(dens))
-        y = sfft.irfft(both, STAT_N, overwrite_x=True)
-        return _periodic(y[:2]), _periodic(y[2:])
+        y = sfft.irfft(both, stat_n, overwrite_x=True)
+        return _periodic(y[:2], n_out), _periodic(y[2:], n_out)
 
     def shelf_hp_delta(self, c, spec, fir=None, hpf=None):
         """shelf_hp에 고역 감쇠 차분을 더한 것. 반환: (main, low, delta_info).
 
-        delta_info는 (start, float32 (FADE_B - start, 2)) 또는 None(freq_decay=0)이다.
+        delta_info는 (start, float32 (fade_b - start, 2)) 또는 None(freq_decay=0)이다.
         """
         if self.cfg.freq_decay == 0.0:
             return (*self.shelf_hp(c, spec, fir, hpf), None)
-        main, low = _shelf_masks(self.plan.hpf(c) if hpf is None else hpf, None if fir is None else fir.tobytes())
+        stat_n, n_out, fade_b = self.spec.stat_n, self.spec.n_out, self.spec.fade_b
+        main, low = _shelf_masks(stat_n, self.plan.hpf(c) if hpf is None else hpf,
+                                 None if fir is None else fir.tobytes())
+        _, _, _, mid_slice, mid_w = _stat_tables(stat_n)
         spec = spec.astype(np.complex64, copy=False)
         both = np.empty((10, spec.shape[1]), np.complex64)
         np.multiply(spec, main, out=both[:2])
         np.multiply(spec, low, out=both[2:4])
-        for k, mask in enumerate(_stat_decay_masks()):
+        for k, mask in enumerate(_stat_decay_masks(stat_n)):
             np.multiply(both[:2], mask, out=both[4 + 2 * k:6 + 2 * k])
-        mid = both[:2, _STAT_MID]
-        dens = float(np.sum((mid.real * mid.real + mid.imag * mid.imag) * _STAT_MID_W)) / STAT_N ** 2
+        mid = both[:2, mid_slice]
+        dens = float(np.sum((mid.real * mid.real + mid.imag * mid.imag) * mid_w)) / stat_n ** 2
         both *= np.float32(1.0 / np.sqrt(dens))
-        y = sfft.irfft(both, STAT_N, overwrite_x=True)
+        y = sfft.irfft(both, stat_n, overwrite_x=True)
         start, *envelopes = _late_delta_envelopes(self.t0s[c], self.cfg)
-        delta = np.zeros((2, FADE_B - start), np.float32)
-        for k, envelope in enumerate(envelopes):  # FADE_B < STAT_N이라 주기 연장이 필요 없다
-            delta += y[4 + 2 * k:6 + 2 * k, start:FADE_B] * envelope
-        return _periodic(y[:2]), _periodic(y[2:4]), (start, np.ascontiguousarray(delta.T))
+        delta = np.zeros((2, fade_b - start), np.float32)
+        for k, envelope in enumerate(envelopes):  # fade_b < stat_n이라 주기 연장이 필요 없다
+            delta += y[4 + 2 * k:6 + 2 * k, start:fade_b] * envelope
+        return _periodic(y[:2], n_out), _periodic(y[2:4], n_out), (start, np.ascontiguousarray(delta.T))
 
     def late_basis(self, c, seed, eq_l):
         """채널, 시드, 후기 EQ에 대한 LateBasis. 마지막 EQ 것만 캐시한다."""
@@ -2396,7 +2534,7 @@ class Synth:
         def ratio(c):
             t0 = self.t0s[c]
             _, low = self.shelf_hp(c, self.stats[c, 0])
-            e_low = energy(bp(low * late_mask(t0, self.cfg), "low"), t0 + ms(self.cfg.window.b), N)
+            e_low = energy(bp(low * late_mask(t0, self.cfg), "low"), t0 + ms(self.cfg.window.b), self.spec.n_out)
             g_l = np.sqrt(self.trans_base["scale_late"] * self.D[c] / FS)
             t_lo = lin(self.cfg.late_db) * lin(self.cfg.low_rel_db) * self.Dlo[c]
             return float(np.sqrt(t_lo / max(e_low, 1e-30)) / g_l)
@@ -2602,6 +2740,13 @@ class Renderer:
         self.e1_seed_fix_log = []
         self._e1, self._amp = {}, {}
         self._input_cache, self._head_spec = {}, {}
+        # 10log10((1 + E_rev) / (1 + E_in)): 목표와 입력(채널 중앙값)의 중역 잔향 대 직접음 비로 어림한다.
+        # 양수면 잔향 증가(DRR 감소), 음수면 잔향 감소(DRR 증가)
+        e_in_vals = [max(float(np.mean(syn.input_mid[c])) / max(syn.D[c], 1e-30) - 1.0, 0.0)
+                     for c in self.plan.active]
+        e_in_med = float(np.median(e_in_vals)) if e_in_vals else 0.0
+        e_rev = float(self.trans["pre50"] + self.trans["post50"])
+        self.drr_delta_db = 10.0 * math.log10((1.0 + e_rev) / (1.0 + e_in_med))
 
     def _eq_fir(self):
         air_db = air_e_db(self.cfg)
@@ -2649,7 +2794,8 @@ class Renderer:
         basis = syn.basis(c)
         late = syn.late_basis(c, seed, self.eq_l)
         gains, total, info = calibrate(basis, e1["er"], late, t0, self.tg, syn.D[c], syn.Dlo[c], syn.dref[c],
-                                       self.trans, self.cfg.window, self.peak, abort_lim_db, cache=e1)
+                                       self.trans, self.cfg.window, self.peak, abort_lim_db, cache=e1,
+                                       allow_low_clamp=self.cfg.is_extended)
         info.update(early_step=si, late_seed=seed, e1=e1["info"])
         return {"info": info, "gains": gains, "total": total, "basis": basis, "late": late, "e1": e1}
 
@@ -2683,7 +2829,7 @@ class Renderer:
         syn_full[lo:hi] += delta
         lim = np.ones(n)
         lim[lo:hi] = cand["total"]
-        parts_early = np.zeros((N, 2))
+        parts_early = np.zeros((len(late.m), 2))
         parts_early[:n] = early_part
         cand.update(y=basis.f + syn_full, parts=(parts_early, late_part),
                     lim=lim[:, None], early_final=early_part * lim[:, None], unit=late.main + (g_lo / g_l) * late.low,
@@ -2753,13 +2899,18 @@ class Renderer:
             cached = self._head_spec[c] = (dry, spectrum(head))
         return cached[1]
 
-    def _ground_mean(self, measure):
-        """지상 채널의 (출력, 입력, 초기, 후기, 직접음) 스펙트럼 평균. 초기는 공기 흡수 전 값으로 바꾼다."""
+    def _ground_mean(self, measure, undo_intended=True):
+        """지상 채널의 (출력, 입력, 초기, 후기, 직접음) 스펙트럼 평균. 초기는 공기 흡수 전 값으로 바꾼다.
+
+        undo_intended가 거짓이면 의도한 감쇠를 되돌리지 않은 평균 그대로다.
+        """
         ground = self.plan.ground
         acc = [np.zeros(len(EQ_C)) for _ in range(5)]
         for values in self.pool.map(measure, ground):
             for i, v in enumerate(values):
                 acc[i] += v / len(ground)
+        if not undo_intended:
+            return acc
         air_db = air_e_db(self.cfg)
         if air_db is not None:  # 공기 흡수는 의도한 감쇠이므로 EQ가 되돌리지 않게 흡수 전 값으로 본다
             e_nc = acc[2] / lin(air_db)
@@ -2785,13 +2936,14 @@ class Renderer:
             env = raw * mask_20_60(t0, win, len(raw)) * self._amplitude(t0, len(raw))
             g_e = np.sqrt(trans["P_early"] * syn.D[c] / FS)
             early = (g_e * early_norm(env, t0, trans, win) * env).astype(np.float32)
+            fade_b = syn.spec.fade_b
             flat = syn._flat.get((c, syn.seeds[c]))
             main, low, delta_info = syn.shelf_hp_delta(c, syn.stats[c, syn.seeds[c]]) if flat is None else flat
             g_l = np.sqrt(trans["scale_late"] * syn.D[c] / FS)
-            late = ((g_l * main[:FADE_B] + g_l * syn.low_repr * low[:FADE_B])
-                    * _late_window(t0, self.cfg)[:FADE_B]).astype(np.float32)
+            late = ((g_l * main[:fade_b] + g_l * syn.low_repr * low[:fade_b])
+                    * _late_window(t0, self.cfg)[:fade_b]).astype(np.float32)
             if delta_info is not None:
-                late[delta_info[0]:FADE_B] += np.float32(g_l) * delta_info[1]
+                late[delta_info[0]:fade_b] += np.float32(g_l) * delta_info[1]
             early_spec = sfft.rfft(early, NFFT_AN, axis=0)
             late_spec = sfft.rfft(late, NFFT_AN, axis=0)
             out = syn.basis(c).X + early_spec + late_spec
@@ -2805,18 +2957,25 @@ class Renderer:
             self.eq_e, self.eq_l, self.eq_info = update_eq(
                 self.eq_e, self.eq_l, rest + E_cur + L_cur, T0, E_cur, L_cur, Dd)
 
+    def _measure_rendered(self, c):
+        """렌더 결과의 (출력, 입력, 초기, 후기, 직접음) 스펙트럼."""
+        out, early, late = self.spectra(self.res[c])
+        return (_spectrum_of(out), self._input_spectrum(c), _spectrum_of(early), _spectrum_of(late),
+                self._head_spectrum(c))
+
+    def expected_dev(self):
+        """EQ가 되돌리지 않는 의도한 감쇠가 지상 평균 출력의 mid_rel 스펙트럼에 만드는 편차(dB, EQ_C)."""
+        rendered = self._ground_mean(self._measure_rendered, undo_intended=False)[0]
+        intended = self._ground_mean(self._measure_rendered)[0]
+        return mid_rel(rendered) - mid_rel(intended)
+
     def eq_pass(self, safety_only=False):
         """현재 지상 9채널 결과로 EQ를 갱신한다. 반환: 다시 렌더할 만큼 바뀌었는지(아니면 EQ를 그대로 둔다).
 
         safety_only면 실측 스펙트럼 편차가 안전 범위를 벗어난 경우에만 갱신한다.
         """
 
-        def measure(c):
-            out, early, late = self.spectra(self.res[c])
-            return (_spectrum_of(out), self._input_spectrum(c), _spectrum_of(early), _spectrum_of(late),
-                    self._head_spectrum(c))
-
-        Ty, T0, E, L, Dd = self._ground_mean(measure)
+        Ty, T0, E, L, Dd = self._ground_mean(self._measure_rendered)
         new_e, new_l, self.eq_info = update_eq(self.eq_e, self.eq_l, Ty, T0, E, L, Dd)
         if safety_only:
             dev = mid_rel(Ty) - mid_rel(T0)
@@ -2928,7 +3087,7 @@ class Renderer:
         self.log(f"  전이 보정: {before:.2f} -> {after:.2f} dB")
         for c in active:
             t0, r = syn.t0s[c], self.res[c]
-            gain = np.ones((N, 1))
+            gain = np.ones((syn.spec.n_out, 1))
             gain[t0:t0 + len(curve), 0] = 10.0 ** (curve / 20.0)
             direct = syn.basis(c).f
             n = len(r["early_final"])
@@ -2960,13 +3119,24 @@ class Renderer:
         diff = third_ild(final[sl], ILD_EARLY_C, E1_NFFT) - third_ild(noap[sl], ILD_EARLY_C, E1_NFFT)
         if np.sqrt(np.mean(diff ** 2)) > 1.0 or np.abs(diff).max() > 2.0:
             return False
+        basis = None
+        if self.cfg.is_extended:  # 검증과 같은 조건의 상호상관. 확장 창은 올패스 시드에 따라 넘을 수 있다
+            dry_f = bp(syn.dry[c][:t0 + ms(max(60.0, win.full_end))], "xc")
+            xc = early_xcorr_max(dry_f, final, t0, win)
+            basis = early_control_basis(final, t0, win)
+            for k, stop in chunk_spans(E1_CONTROL_CHUNKS, self.cfg.early_control_count):
+                controls = early_controls(basis, self.plan.seed_id[c], self.cfg.base_seed, k, stop, win)
+                if xc <= float(np.max(early_xcorr_batch(dry_f, controls, t0, win))):
+                    break
+            else:
+                return False
         e1 = r["info"]["e1"]
         # 리미터도 E1 보정도 없으면 최종 초기반사는 E1이 판정한 신호의 상수배라 같은 대조군 조건을 다시 보지 않는다
         if (np.all(r["total"] == 1.0) and not e1["iters"] and e1["autocorr_goal"] is not None
                 and e1["autocorr_after"] <= e1["autocorr_goal"]):
             return True
-        ac = early_autocorr_max(final, t0)
-        basis = early_control_basis(final, t0, win)
+        ac = early_autocorr_max(final, t0, win=win)
+        basis = early_control_basis(final, t0, win) if basis is None else basis
         for k, stop in chunk_spans(E1_CONTROL_CHUNKS, self.cfg.early_control_count):
             controls = early_controls(basis, self.plan.seed_id[c], self.cfg.base_seed, k, stop, win)
             if ac <= float(np.max(early_autocorr_batch(controls))):
@@ -3087,7 +3257,7 @@ class Renderer:
             basis = syn.basis(c)
             lo, hi = basis.lo, basis.hi
             e1 = self.early_e1(c, s, idx[c])
-            n = wb + ms(80)
+            n = min(wb + ms(80), len(e1["er"]))
             e_c = np.sqrt(trans["P_early"] * syn.D[c] / FS) * e1["er"][:n]
             total, pk = limit_gain(basis.peak, e_c[lo:hi], wa - lo, wb - lo, syn.dref[c], self.peak)
             red = 0.0
@@ -3317,18 +3487,24 @@ class Renderer:
                 self.select_fl_fr_early_seeds(self.step["FL"], self.step["FR"], "EQ후 재선택")
                 self.render_many(("FL", "FR"), "FL/FR 재렌더")
 
-        changed = self.mid_ild_pass("1차")
-        self.render_many(changed, "중역 ILD 1차")
+        # 확장 설정에서 잔향이 입력보다 1dB 넘게 줄면(근거리) 총 ILD가 커지는 것이 자연스러워 직접음 ILD를 줄이지 않는다
+        if self.cfg.is_extended and self.drr_delta_db < -1.0:
+            self.log(f"  중역 ILD 보정 생략: 입력보다 잔향 감소(DRR 증가) {-self.drr_delta_db:.1f} dB")
+        else:
+            changed = self.mid_ild_pass("1차")
+            self.render_many(changed, "중역 ILD 1차")
 
-        changed = self.mid_ild_pass("2차")
-        if changed:
-            eq_changed = self.eq_pass()
-            self.render_many(plan.active if eq_changed else changed, "중역 ILD 2차")
+            changed = self.mid_ild_pass("2차")
+            if changed:
+                eq_changed = self.eq_pass()
+                self.render_many(plan.active if eq_changed else changed, "중역 ILD 2차")
 
         self.fix_e1_seeds("최종 렌더 후", final=True)  # 뒤에 eq_pass를 실행하지 않는다
         self.fix_transition()
+        if self.cfg.is_extended:  # finish()가 스펙트럼 자료를 버리기 전에 구한다
+            self.eq_info["expected_dev_db"] = self.expected_dev()
         self.finish()
-        out = np.zeros((N, plan.layout.n_channels))
+        out = np.zeros((syn.spec.n_out, plan.layout.n_channels))
         for c in plan.active:
             s = plan.spk[c]
             out[:, s.left_idx] = self.res[c]["y"][:, 0]
@@ -3365,6 +3541,8 @@ def run_core(x_48k: np.ndarray, t0s: dict[str, int] | None = None, config: Shape
              noise_floor_info=None, lfe_info=None, canonical_input: bool = True) -> CoreResult:
     """(98646, C) 48kHz, min t0 = 1149인 코어 BRIR을 셰이핑한다.
 
+    decay_t가 1.5s를 넘으면 입력을 LONG_IR 길이로 제로패딩하며 출력도 그 길이다.
+
     layout을 생략하면 standard-32ch다. t0s를 생략하면 채널별 두 귀 onset 중 이른 값을 쓴다.
     early_modes(채널 -> shift/ceil/synthetic)를 생략하면, layout과 noise_floor_info도 없을 때는
     천장=ceil, 나머지=shift이고, 그 밖에는 자동 판정한다.
@@ -3389,6 +3567,9 @@ def run_core(x_48k: np.ndarray, t0s: dict[str, int] | None = None, config: Shape
     if not min(t0s.values()) >= ms(1):
         raise ValueError(f"직접음 도착(t0)은 {ms(1)}샘플 이상이어야 합니다: {min(t0s.values())}")
     lfe_info = layouts.analyze_lfe(x, layout) if lfe_info is None else lfe_info
+    spec = ir_spec(cfg)
+    if spec.n_out > N:
+        x = np.concatenate([x, np.zeros((spec.n_out - N, layout.n_channels))])
 
     modes = {c: "ceil" if plan.role[c] == "ceiling" else "shift" for c in plan.active}
     if early_modes is None and auto_early:
@@ -3424,6 +3605,7 @@ def run_core(x_48k: np.ndarray, t0s: dict[str, int] | None = None, config: Shape
         target_mode=syn.target_mode, low_repr_used=syn.low_repr, low_repr_mode=syn.low_repr_mode,
         low_repr_estimate=syn.low_repr_estimate, lfe_info=lfe_info,
         order_clamped=sorted(ren.order_clamped), peak_limit=ren.peak,
+        n_out=spec.n_out, fade_a=spec.fade_a, fade_b=spec.fade_b, drr_delta_db=ren.drr_delta_db,
         input_stats={"e20_100": syn._orig_20_100, "spectrum": ren._input_cache, "ear_mid": syn.input_mid},
         oct_rho=syn.oct_rho, room_metrics=acoustics.estimate_room(cfg, ren.trans),
     )

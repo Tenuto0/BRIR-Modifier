@@ -62,7 +62,7 @@ python scripts/modify_brir.py <입력> --inspect
 - `track_swap_violations`가 있으면 트랙 매핑이 맞는지. 맞다고 확인된 경우에만 `--ignore-polarity-check`.
 - `synthetic`이 나오면 그대로 진행할지, `--early-mode shift|ceil`로 강제할지(강제는 모든 채널에 적용).
 - LFE가 `passthrough`(원본 유지) 또는 `scaled_fc_copy`(FC 비례 복사)로 판정된 것이 의도와 맞는지.
-- 목표 레벨이나 초기반사 창을 바꿀지([tuning-guide.md](references/tuning-guide.md)). `itdg_ms`는 `18~25 ms`(기본 `22`)다.
+- 목표 레벨이나 초기반사 창을 바꿀지([tuning-guide.md](references/tuning-guide.md)). `itdg_ms`는 `10~35 ms`(기본 `22`)다.
 
 ## 4. 실행
 
@@ -70,8 +70,10 @@ python scripts/modify_brir.py <입력> --inspect
 python scripts/modify_brir.py <입력> <출력.wav> [--layout <이름|json>] [--preset quality|fast] [--workers N] [--head trim|full]
 ```
 
+- 확장 범위: `early_db`/`late_db` 상한 `+6 dB`, `decay_t` `0.25~2.5 s`, `early_end_ms` `30~90 ms`. `decay_t`가 1.5 s를 넘으면 IR 길이가 `2.68 s`로 자동 연장된다. 전체 범위는 [tuning-guide.md](references/tuning-guide.md).
+- `--room-width-m --room-depth-m --room-height-m`는 셋을 함께 준다. 공간 추정에 실제 치수를 쓸 뿐 다른 값을 유도하지 않는다(공간·거리에서 값을 유도하는 것은 GUI).
 - 기존 파일은 덮어쓰지 않는다. 출력, `<출력.wav>.report.json`, `<출력.wav>.channels.txt`가 모두 없는 새 경로를 준다.
-- 기본은 `quality`, `workers`는 자동(`max(1, min(8, CPU//2))`), `trim`. `workers`는 스레드 수다. 기준 9.1.4(13채널, 이전 기본값)의 콜드 CLI 실측은 `workers=8` 약 2.7초, `workers=1` 약 4.4초다(Windows, 16스레드 AMD CPU). PC와 입력에 따라 달라진다. 메모리 부족 등 오류가 나면 `--workers 1`로 실행한다.
+- 기본은 `quality`, `workers`는 자동(`max(1, min(8, CPU//2))`), `trim`. `workers`는 스레드 수다. 기준 9.1.4(13채널, 현재 기본값)의 콜드 CLI 실측은 `workers=8` 중앙값 2.86초(5회, `2.84~2.87초`), 이전 기본값 `workers=1` 약 4.4초다(Windows, 16스레드 AMD CPU). PC와 입력에 따라 달라진다. 메모리 부족 등 오류가 나면 `--workers 1`로 실행한다.
 - 종료 코드: `0` 합격, `1` 오류(출력 없음), `2` 출력은 썼지만 검증 미달. 명령행 인자 오류도 `2`이며 이때는 출력이 없다.
 
 ## 5. 리포트 확인

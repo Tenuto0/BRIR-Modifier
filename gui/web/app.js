@@ -11,7 +11,18 @@
     { key: "plateau_ms", group: "time", name: "평탄 구간", help: "잔향이 유지되는 시간", good: [100, 250], step: 1, digits: 0, unit: "ms" },
     { key: "decay_t", group: "time", name: "감쇠 시간", help: "클수록 천천히 사라짐", good: [0.5, 1], step: 0.01, digits: 2, unit: "s" },
     { key: "freq_decay", group: "time", name: "고역 감쇠", help: "공기 흡수 기반 고역 자연 감쇠 (0=평탄, 1=자동)", step: 0.05, digits: 2, unit: "" },
+    { key: "itdg_ms", group: "window", name: "초기 지연", help: "직접음과 첫 반사 사이의 간격(ITDG)", step: 0.5, digits: 1, unit: "ms" },
+    { key: "early_end_ms", group: "window", name: "초기 끝", help: "초기 반사 구간의 끝", step: 0.5, digits: 1, unit: "ms" },
+    { key: "buildup_end_ms", group: "window", name: "빌드업", help: "반사가 서서히 커지는 구간의 끝(끄면 없음)", step: 0.5, digits: 1, unit: "ms", toggle: true },
+    { key: "air_max_db", group: "air", name: "공기 흡수", help: "초기 반사의 16 kHz 최대 감쇠", step: 0.1, digits: 1, unit: "dB" },
+    { key: "early_peak_rel_db", group: "air", name: "정점 한계", help: "초기 반사 정점 한계(초기 반사 대비)", step: 0.1, digits: 1, unit: "dB" },
   ];
+  // 공간 패널: 입력 id와 값 이름
+  const ROOM_FIELDS = [
+    ["room-width", "width_m", 1], ["room-depth", "depth_m", 1], ["room-height", "height_m", 1],
+    ["room-distance", "distance_m", 1], ["room-reverb", "reverb_s", 2],
+  ];
+  const DIMENSIONS = ["width_m", "depth_m", "height_m"];
   const THEME_COLORS = { dark: "#131416", light: "#f6f7f8" };
   const STAGES = ["분석", "잔향 합성", "초기 반사", "음색 보정", "검증"];
   const VERDICTS = {
@@ -64,6 +75,9 @@
     updateChecking: false,
     updateLatest: false,
     updateError: "",
+    room: null,          // 공간 패널의 입력값
+    roomLinked: true,    // 거짓이면 직접 조정됨
+    designPending: false,
   };
 
   const busy = () => app.server.status === "running" || app.server.status === "committing";
@@ -75,6 +89,10 @@
     app.config.itdg_ms, app.config.early_end_ms, app.config.buildup_end_ms]);
   // 음향 설정 필드. 부트스트랩 뒤에 채운다
   let SHAPE_KEYS = [];
+  let ROOM_KEYS = [];
+  const soundKeys = () => [...SHAPE_KEYS, ...ROOM_KEYS];
+  const isDefaultSound = () => soundKeys().every((key) => app.config[key] === app.boot.defaults[key]);
+  const clamp = (value, [low, high]) => Math.min(high, Math.max(low, value));
 
   function element(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -139,7 +157,7 @@
     $("rail-input-ms").textContent = onsets.length ? `${Math.min(...onsets).toFixed(1)} ms` : "";
 
     if (app.previewError) setNode("shape", "설정 오류", "err");
-    else setNode("shape", SHAPE_KEYS.every((k) => app.config[k] === app.boot.defaults[k]) ? "기본값" : "사용자 지정", "on");
+    else setNode("shape", isDefaultSound() ? "기본값" : "사용자 지정", "on");
     $("rail-shape-ms").textContent = `${app.config.decay_t.toFixed(2)} s`;
 
     const { status, result: output } = app.server;
@@ -293,6 +311,7 @@
     if (!app.config) return ["초기화 중입니다.", null];
     if (!inputPath()) return ["입력을 선택하세요.", "input"];
     if (!layoutArg()) return ["레이아웃 JSON 파일을 선택하세요.", "input"];
+    if (app.designPending) return ["공간 설정을 계산하는 중입니다.", "shape"];
     if (app.previewError) return ["잔향 설정에 오류가 있습니다.", "shape"];
     if (app.inspect.error) return ["진단 요청에 실패했습니다.", "input"];
     const current = currentInspect();
@@ -488,10 +507,40 @@
   // ---------------------------------------------------------------- 설정 컨트롤
   const controls = {};
 
+  /** 다른 값에 따라 달라지는 허용 범위 */
+  function bounds(key) {
+    const { ranges } = app.boot;
+    const { itdg_ms: start, early_end_ms: end } = app.config;
+    const up = (value) => Math.ceil(value * 2) / 2;
+    const down = (value) => Math.floor(value * 2) / 2;
+    if (key === "early_end_ms") {
+      return [up(Math.max(ranges[key][0], start + 20)), down(Math.min(ranges[key][1], start + 55))];
+    }
+    if (key === "buildup_end_ms") return [up(start + 10), down(end - 10)];
+    if (key === "plateau_ms") return [Math.max(ranges[key][0], Math.ceil(end + 20)), ranges[key][1]];
+    return ranges[key];
+  }
+
+  /** 초기 창을 바꾸면 딸린 값을 허용 범위 안으로 옮긴다 */
+  function constrainWindow() {
+    const { config } = app;
+    for (const key of ["early_end_ms", "buildup_end_ms", "plateau_ms"]) {
+      if (key === "buildup_end_ms" && config[key] === 0) continue;
+      config[key] = clamp(config[key], bounds(key));
+    }
+  }
+
   function setConfig(key, value) {
     app.config[key] = value;
+    const sound = key !== "workers" && key !== "seed_pool";
+    if (key === "itdg_ms" || key === "early_end_ms") constrainWindow();
+    if (sound) {
+      app.roomLinked = false;
+      showRoomNotes();
+      renderRoomState();
+    }
     syncControls();
-    if (key !== "workers" && key !== "seed_pool") schedulePreview();
+    if (sound) schedulePreview();
     checkInspectStale();
     render();
   }
@@ -503,31 +552,36 @@
 
   function buildSliders() {
     for (const item of SLIDERS) {
-      const [low, high] = app.boot.ranges[item.key];
       const id = `value-${item.key}`;
-      const ratio = (value) => (value - low) / (high - low);
-      const range = element("input", { type: "range", min: low, max: high, step: item.step });
+      const range = element("input", { type: "range", step: item.step });
       range.setAttribute("aria-label", item.unit ? `${item.name} (${item.unit})` : item.name);
       const slot = element("div", { className: "sl" }, element("i"), range);
-      slot.style.setProperty("--d", ratio(app.boot.defaults[item.key]));
-      if (item.good) {
-        slot.style.setProperty("--a", ratio(item.good[0]));
-        slot.style.setProperty("--b", ratio(item.good[1]));
-      }
-      const number = element("input", { type: "number", id, min: low, max: high, step: item.step });
-      const reset = () => setConfig(item.key, app.boot.defaults[item.key]);
+      const number = element("input", { type: "number", id, step: item.step });
+      const reset = () => {
+        if (item.toggle && app.config[item.key] === 0) return;
+        setConfig(item.key, clamp(app.boot.defaults[item.key], bounds(item.key)));
+      };
       range.addEventListener("input", () => setConfig(item.key, Number(Number(range.value).toFixed(item.digits))));
       range.addEventListener("dblclick", reset);
       number.addEventListener("change", () => {
         const raw = Number(number.value);
         if (number.value === "" || !Number.isFinite(raw)) return syncControls();
-        setConfig(item.key, Number(Math.min(high, Math.max(low, raw)).toFixed(item.digits)));
+        setConfig(item.key, Number(clamp(raw, bounds(item.key)).toFixed(item.digits)));
       });
-      const row = element("div", { className: "ctl" },
-        element("label", { htmlFor: id, textContent: item.name }), slot,
+      const label = element("label", { htmlFor: id, textContent: item.name });
+      let toggle = null;
+      if (item.toggle) {
+        toggle = element("input", { type: "checkbox" });
+        toggle.setAttribute("aria-label", `${item.name} 사용`);
+        toggle.addEventListener("change", () => setConfig(item.key,
+          toggle.checked ? clamp(app.boot.defaults[item.key], bounds(item.key)) : 0));
+        label.htmlFor = "";
+        label.replaceChildren(toggle, item.name);
+      }
+      const row = element("div", { className: "ctl" }, label, slot,
         element("span", { className: "cap" }, number, element("span", { textContent: item.unit })));
       $(`sliders-${item.group}`).append(row);
-      controls[item.key] = { range, number, slot, row, item, ratio, digits: item.digits };
+      controls[item.key] = { range, number, slot, row, item, toggle, digits: item.digits };
     }
     windowRow = element("div", { className: "ctl" }, element("span", { textContent: "초기 지연" }),
       element("span", { className: "faint window" }), element("span", { className: "fixed" }));
@@ -555,13 +609,27 @@
 
   function syncControls() {
     const { defaults, preset_seed_pool: presets } = app.boot;
-    for (const [key, { range, number, slot, ratio, digits }] of Object.entries(controls)) {
+    for (const [key, { range, number, slot, item, toggle, digits }] of Object.entries(controls)) {
+      const [low, high] = bounds(key);
+      const ratio = (value) => clamp(high > low ? (value - low) / (high - low) : 0, [0, 1]);
+      // 범위를 먼저 정해야 값이 이전 범위에 잘리지 않는다
+      range.min = number.min = low;
+      range.max = number.max = high;
       range.value = app.config[key];
       number.value = app.config[key].toFixed(digits);
       slot.style.setProperty("--p", ratio(app.config[key]));
+      slot.style.setProperty("--d", ratio(defaults[key]));
+      if (item.good) {
+        slot.style.setProperty("--a", ratio(item.good[0]));
+        slot.style.setProperty("--b", ratio(item.good[1]));
+      }
+      if (toggle) {
+        toggle.checked = app.config[key] > 0;
+        range.disabled = number.disabled = !toggle.checked;
+      }
     }
     syncWindowText();
-    $("reset-shape").disabled = SHAPE_KEYS.every((key) => app.config[key] === defaults[key]);
+    $("reset-shape").disabled = isDefaultSound();
     $("reset-all").disabled = Object.keys(defaults).every((key) => app.config[key] === defaults[key]);
     const preset = Object.keys(presets).find((name) => presets[name] === app.config.seed_pool);
     $("seed-preset").value = preset || "custom";
@@ -573,8 +641,89 @@
       ? `불러온 설정에만 있는 값(읽기 전용): ${hidden.map((key) => `${key}=${app.config[key]}`).join(", ")}` : "";
   }
 
-  function replaceConfig(config) {
+  // ---------------------------------------------------------------- 공간 설정
+  const ratioIn = (value, [low, high]) => clamp((value - low) / (high - low), [0, 1]);
+
+  function syncRoomPanel() {
+    const { room_ranges: ranges, default_room: defaults } = app.boot;
+    for (const [id, key, digits] of ROOM_FIELDS) {
+      const number = $(id);
+      [number.min, number.max] = ranges[key];
+      number.value = app.room[key].toFixed(digits);
+      const range = $(`${id}-range`);
+      if (!range) continue;
+      [range.min, range.max] = ranges[key];
+      range.value = app.room[key];
+      range.parentElement.style.setProperty("--p", ratioIn(app.room[key], ranges[key]));
+      range.parentElement.style.setProperty("--d", ratioIn(defaults[key], ranges[key]));
+    }
+  }
+
+  function renderRoomState() {
+    const badge = $("room-state");
+    badge.textContent = app.roomLinked ? "공간 연동" : "직접 조정됨";
+    badge.classList.toggle("manual", !app.roomLinked);
+    $("room-state-hint").hidden = app.roomLinked;
+  }
+
+  function showRoomNotes(parts = [], error = false) {
+    const line = $("room-notes");
+    line.hidden = !parts.length;
+    line.classList.toggle("err", error);
+    line.replaceChildren(...parts);
+  }
+
+  function setRoom(key, raw, digits) {
+    const { room_ranges: ranges } = app.boot;
+    const old = app.room[key];
+    const value = Number(clamp(raw, ranges[key]).toFixed(digits));
+    if (DIMENSIONS.includes(key) && $("room-lock-ratio").checked) {
+      // 세 치수가 모두 범위 안에 남는 배율로 제한한다
+      const factor = clamp(raw / old, [
+        Math.max(...DIMENSIONS.map((name) => ranges[name][0] / app.room[name])),
+        Math.min(...DIMENSIONS.map((name) => ranges[name][1] / app.room[name])),
+      ]);
+      for (const name of DIMENSIONS) {
+        app.room[name] = Number(clamp(app.room[name] * factor, ranges[name]).toFixed(digits));
+      }
+    } else {
+      app.room[key] = value;
+    }
+    syncRoomPanel();
+    scheduleDesign();
+  }
+
+  function bindRoom() {
+    for (const [id, key, digits] of ROOM_FIELDS) {
+      $(id).addEventListener("change", () => {
+        const raw = Number($(id).value);
+        if ($(id).value === "" || !Number.isFinite(raw)) return syncRoomPanel();
+        setRoom(key, raw, digits);
+      });
+      const range = $(`${id}-range`);
+      if (range) range.addEventListener("input", () => setRoom(key, Number(range.value), digits));
+    }
+  }
+
+  /** 불러오거나 되돌린 설정에 공간 패널과 상태 표시를 맞춘다 */
+  function adoptRoom(metrics) {
+    app.roomLinked = isDefaultSound();
+    if (app.roomLinked) {
+      app.room = { ...app.boot.default_room };
+    } else if (metrics) {
+      const source = { ...metrics, reverb_s: app.config.decay_t };
+      for (const [, key, digits] of ROOM_FIELDS) {
+        app.room[key] = Number(clamp(source[key], app.boot.room_ranges[key]).toFixed(digits));
+      }
+    }
+    syncRoomPanel();
+    renderRoomState();
+    showRoomNotes();
+  }
+
+  function replaceConfig(config, metrics) {
     app.config = { ...config };
+    adoptRoom(metrics);
     syncControls();
     schedulePreview();
     checkInspectStale();
@@ -589,7 +738,7 @@
       showNotice("");
       const config = reply.normalized_config;
       if (!Object.hasOwn(data, "workers")) config.workers = app.boot.recommended_workers;
-      replaceConfig(config);
+      replaceConfig(config, reply.room_metrics);
     } catch (error) {
       showNotice(`설정을 불러오지 못했습니다: ${error.message}`);
     }
@@ -609,14 +758,69 @@
   let previewAbort = null;
   let previewSeq = 0;
 
-  function schedulePreview() {
+  /** 미리보기와 공간 설계가 순번과 AbortController를 함께 쓴다. 새 요청은 이전 것을 즉시 버린다 */
+  function queueRequest(send, design) {
     clearTimeout(previewTimer);
-    previewTimer = setTimeout(requestPreview, 80);
+    previewSeq += 1;
+    if (previewAbort) previewAbort.abort();
+    app.designPending = design;
+    previewTimer = setTimeout(send, 80);
+  }
+
+  function schedulePreview() {
+    queueRequest(requestPreview, false);
+  }
+
+  function scheduleDesign() {
+    queueRequest(requestDesign, true);
+    render();
+  }
+
+  function showPreviewError() {
+    $("preview-error").hidden = !app.previewError;
+    $("preview-error").textContent = app.previewError || "";
+  }
+
+  async function requestDesign() {
+    const seq = previewSeq;
+    previewAbort = new AbortController();
+    const room = { ...app.room };
+    try {
+      const reply = await api("/api/design-room", {
+        method: "POST", body: { room, config: app.config }, signal: previewAbort.signal,
+      });
+      if (seq !== previewSeq) return;
+      // 계산 설정(workers, 시드)은 요청 뒤에 바뀌었을 수 있어 소리 설정만 받는다
+      for (const key of soundKeys()) app.config[key] = reply.config[key];
+      app.preview = reply.preview;
+      app.previewError = null;
+      app.designPending = false;
+      app.roomLinked = true;
+      // 포화 안내(첫 항목)는 아래의 강조 문구로 대신한다
+      const notes = reply.notes.slice(reply.saturated ? 1 : 0).join(" · ");
+      showRoomNotes([
+        ...(reply.saturated ? [element("strong", {
+          textContent: `요청 거리 ${room.distance_m.toFixed(1)} m → 도달 ${reply.achieved_distance_m.toFixed(1)} m(DSP 잔향 범위 제한) `,
+        })] : []),
+        ...(notes ? [notes] : []),
+      ]);
+      renderRoomState();
+      syncControls();
+      renderRoomMetrics();
+      drawGraph();
+      showPreviewError();
+      checkInspectStale();
+      render();
+    } catch (error) {
+      if (seq !== previewSeq || error.name === "AbortError") return;
+      showRoomNotes([`공간 설정을 적용하지 못했습니다: ${error.message}`], true);
+      schedulePreview();  // 설계 때문에 취소된 미리보기를 현재 설정으로 다시 받는다
+      render();
+    }
   }
 
   async function requestPreview() {
-    const seq = ++previewSeq;
-    if (previewAbort) previewAbort.abort();
+    const seq = previewSeq;
     previewAbort = new AbortController();
     try {
       const reply = await api("/api/preview", {
@@ -631,8 +835,7 @@
       if (seq !== previewSeq || error.name === "AbortError") return;
       app.previewError = error.message;
     }
-    $("preview-error").hidden = !app.previewError;
-    $("preview-error").textContent = app.previewError || "";
+    showPreviewError();
     render();
   }
 
@@ -647,14 +850,16 @@
       node.dataset.tip = tip;
     };
     set("kpi-room", `약 ${num(room.width_m, 0)} × ${num(room.depth_m, 0)} × ${num(room.height_m, 0)} m`, "",
-      `부피 ${num(room.volume_m3, 0)} m³ · 등가 흡음률 ᾱ ${num(room.alpha_bar, 2)} · ${room.aspect_ratio} 형상 가정`);
+      `부피 ${num(room.volume_m3, 0)} m³ · 등가 흡음률 ᾱ ${num(room.alpha_bar, 2)} · ${room.aspect_ratio} ${
+        room.room_explicit ? "지정 공간" : "형상 가정"}`);
     set("kpi-distance", `약 ${num(room.distance_m, 1)} m`, `임계 거리 d_c ${num(room.dc_m, 1)} m`,
       `지향 계수 Q=${room.q_assumed} 가정 추정치 · 천장 1차 반사 예측 ITDG ${num(room.ceiling_itdg_ms, 1)} ms`);
     set("kpi-ratio", `${num(room.r_over_dc, 2)}×`,
       `${room.dc_label} · DRR ${room.drr_db == null ? "–" : signed(room.drr_db, 1)}`,
       "음원 거리 / 임계 거리");
     set("kpi-decay", room.t30_eff_s == null ? `T ${num(room.decay_by_hz["1000"], 2)} s` : `T30 ${num(room.t30_eff_s, 2)} s`,
-      "", `감쇠 시간 · ${Object.entries(room.decay_by_hz)
+      room.ir_duration_s > 2.1 ? `IR ${num(room.ir_duration_s, 2)} s (자동 연장)` : "IR 2.0 s",
+      `감쇠 시간 · ${Object.entries(room.decay_by_hz)
         .map(([hz, value]) => `${Number(hz) / 1000} kHz ${num(value, 2)} s`).join(" / ")}`);
   }
 
@@ -911,7 +1116,7 @@
 
     $("reset-all").addEventListener("click", () => replaceConfig(app.boot.defaults));
     $("reset-shape").addEventListener("click", () => {
-      const restored = Object.fromEntries(SHAPE_KEYS.map((key) => [key, app.boot.defaults[key]]));
+      const restored = Object.fromEntries(soundKeys().map((key) => [key, app.boot.defaults[key]]));
       replaceConfig({ ...app.config, ...restored });
     });
     $("seed-preset").addEventListener("change", () =>
@@ -1040,6 +1245,8 @@
     app.boot.defaults = { ...app.boot.defaults, workers: app.boot.recommended_workers };
     app.config = { ...app.boot.defaults };
     SHAPE_KEYS = app.boot.shape_keys;
+    ROOM_KEYS = app.boot.room_keys;
+    app.room = { ...app.boot.default_room };  // 표시만 채운다. 설계는 사용자가 조작할 때만 요청한다
     for (const item of app.boot.layouts) {
       $("layout").append(element("option", { value: item.name, textContent: `${item.name} (${item.n_channels}ch)` }));
     }
@@ -1051,6 +1258,8 @@
     $("workers-hint").textContent = `추천 ${app.boot.recommended_workers}개, 최대 ${app.boot.cpu_count}개`;
     buildSliders();
     bindEvents();
+    bindRoom();
+    syncRoomPanel();
     syncControls();
     go("input");
     new ResizeObserver(drawGraph).observe($("graph"));

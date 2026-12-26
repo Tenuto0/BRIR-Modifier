@@ -16,26 +16,28 @@
 
 - 직접음 ILD 보정량은 자동이며 조절 옵션이 없다.
 - 영위상 필터에 의한 프리링을 없애는 옵션은 없다.
-- 출력은 2.0 s에서 끝나므로 `decay_t`를 크게 해도 그 뒤는 남지 않는다.
+- 출력은 2.0 s에서 끝난다. `decay_t`가 1.5 s를 넘으면 2.68 s까지 자동 연장한다.
 
 ## 허용 범위
 
 | 옵션 | 설정 키 | 기본 | 범위 |
 | --- | --- | --- | --- |
-| `--early-db` | `early_db` | -4.5 | -12 ~ -2 |
-| `--late-db` | `late_db` | -5.5 | -15 ~ -2 |
+| `--early-db` | `early_db` | -4.5 | -18 ~ +6 |
+| `--late-db` | `late_db` | -5.5 | -20 ~ +6 |
 | `--low-rel-db` | `low_rel_db` | -12.0 | -12 ~ -2 |
-| `--plateau-ms` | `plateau_ms` | 100 | 80 ~ 350 |
-| `--decay-t` | `decay_t` | 1.0 | 0.35 ~ 1.5 |
+| `--plateau-ms` | `plateau_ms` | 100 | 50 ~ 350 |
+| `--decay-t` | `decay_t` | 1.0 | 0.25 ~ 2.5 |
 | `--freq-decay` | `freq_decay` | 1.0 | 0 ~ 1 |
-| `--itdg-ms` | `itdg_ms` | 22 | 18 ~ 25 |
-| `--early-end-ms` | `early_end_ms` | 60 | 45 ~ 65 (`itdg_ms`보다 25 ~ 40 뒤) |
+| `--itdg-ms` | `itdg_ms` | 22 | 10 ~ 35 |
+| `--early-end-ms` | `early_end_ms` | 60 | 30 ~ 90 (`itdg_ms`보다 20 ~ 55 뒤) |
 | `--buildup-end-ms` | `buildup_end_ms` | 50 | 0 또는 `itdg_ms+10` ~ `early_end_ms-10` |
 | `--air-start-hz` | `air_start_hz` | 4000 | 2000 ~ 12000 |
-| `--air-max-db` | `air_max_db` | -3.0 | -3 ~ 0 |
+| `--air-max-db` | `air_max_db` | -3.0 | -6 ~ 0 |
 | `--early-peak-rel-db` | `early_peak_rel_db` | -8.0 | -12 ~ -6 |
+| `--room-width-m`, `--room-depth-m` | `room_width_m`, `room_depth_m` | 0 | 0 또는 3 ~ 40 |
+| `--room-height-m` | `room_height_m` | 0 | 0 또는 2.2 ~ 20 |
 
-`plateau_ms`는 `early_end_ms + 20` 이상이어야 한다.
+`plateau_ms`는 `early_end_ms + 20` 이상이어야 한다. 공간 치수는 셋 다 0이거나 셋 다 범위 안이어야 한다. 이전 범위를 벗어난 설정에는 [확장 검증 규칙](algorithm.md#확장-설정의-처리와-검증)을 쓴다.
 
 ## 기본값
 

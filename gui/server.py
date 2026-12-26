@@ -48,11 +48,42 @@ class Preview:
         self._lock = threading.Lock()
         self._default = None
         self._end = core.ms(1000)
-        self._index = np.linspace(0, self._end, 401).astype(int)
+        # 0~1000ms는 2.5ms 간격 401점, 1025~2650ms는 25ms 간격 66점
+        self._tail = np.linspace(core.ms(1025), core.ms(2650), 66).astype(int)
+        self._index = np.concatenate([np.linspace(0, self._end, 401).astype(int), self._tail])
 
     @staticmethod
     def _db(power):
         return 10 * np.log10(np.maximum(power / 1000.0, 1e-12))
+
+    @staticmethod
+    def _sample_power(arr, idx):
+        """arr[idx]. 배열 끝(STANDARD 길이) 뒤의 점은 0이다."""
+        out = np.zeros(len(idx))
+        inside = idx < len(arr)
+        out[inside] = arr[idx[inside]]
+        return out
+
+    def design(self, data):
+        """공간 설정에서 값을 유도하고 미리보기까지 한 번에 만든다."""
+        room = data.get("room")
+        if not isinstance(room, dict):
+            raise ApiError(400, "invalid_room", "room은 JSON 객체여야 합니다", "room")
+        _, current = resolve_config(data.get("config"))
+        try:
+            numbers = {}
+            for name in acoustics.ROOM_RANGES:
+                value = room.get(name)
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise TypeError(f"{name}은(는) 숫자여야 합니다")
+                numbers[name] = float(value)
+            designed = acoustics.design_room(**numbers, base_values=current)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ApiError(422, "invalid_room", str(exc), "room") from exc
+        preview = self.build(designed["values"])
+        return {"config": preview["normalized_config"], "preview": preview,
+                "achieved_distance_m": designed["achieved_distance_m"],
+                "saturated": designed["saturated"], "notes": designed["notes"]}
 
     def build(self, raw):
         cfg, values = resolve_config(raw)
@@ -62,25 +93,27 @@ class Preview:
                 if self._default is None:
                     base = core.ShapeConfig()
                     trans = core.solve_transition(base.early_db, base.late_db, base)
-                    self._default = self._db(trans["P_target"][self._index]).tolist()
+                    self._default = self._db(self._sample_power(trans["P_target"], self._index)).tolist()
                 trans = core.solve_transition(cfg.early_db, cfg.late_db, cfg)
             except RuntimeError as exc:
                 raise ApiError(422, "solve_failed", str(exc), "config") from exc
-        low_index = np.linspace(core.ms(cfg.early_end_ms), self._end, 381).astype(int)
+        low_index = np.concatenate(
+            [np.linspace(core.ms(cfg.early_end_ms), self._end, 381).astype(int), self._tail])
+        target = self._sample_power(trans["P_target"], self._index)
         hf_8k_db = None
         if cfg.freq_decay > 0.0:
             t_s = self._index / core.FS
             decay_8k = acoustics.decay_time_at(8000, cfg.decay_t, cfg.freq_decay)
             diff = core.envelope_db_for(t_s, cfg, decay_8k) - core.envelope_db_for(t_s, cfg)
-            hf_8k_db = self._db(trans["P_target"][self._index] * 10.0 ** (diff / 10.0)).tolist()
+            hf_8k_db = self._db(target * 10.0 ** (diff / 10.0)).tolist()
         return {
             "room_metrics": acoustics.estimate_room(cfg, trans),
             "hf_8k_db": hf_8k_db,
             "t_ms": (self._index * 1000 / core.FS).tolist(),
-            "current_db": self._db(trans["P_target"][self._index]).tolist(),
+            "current_db": self._db(target).tolist(),
             "default_db": self._default,
             "low_t_ms": (low_index * 1000 / core.FS).tolist(),
-            "low_db": self._db(trans["P_late"][low_index] * core.lin(cfg.low_rel_db)).tolist(),
+            "low_db": self._db(self._sample_power(trans["P_late"], low_index) * core.lin(cfg.low_rel_db)).tolist(),
             "is_default_profile": cfg.is_default_profile,
             "normalized_config": values,
             "compute_ms": (time.perf_counter() - started) * 1000,
@@ -185,12 +218,23 @@ class Lifecycle:
             self._cancel_timer()
 
 
+def default_room():
+    """공간 패널의 초기값. 기본 설정의 등가 공간이며 설정에는 적용하지 않는다."""
+    cfg = core.ShapeConfig()
+    room = acoustics.estimate_room(cfg)
+    values = {key: round(room[key], 1) for key in ("width_m", "depth_m", "height_m", "distance_m")}
+    return dict(values, reverb_s=round(cfg.decay_t, 2))
+
+
 def bootstrap(no_browser):
     return {
         "version": __version__,
         "defaults": dataclasses.asdict(core.ShapeConfig()),
         "ranges": core.CONFIG_RANGES,
         "shape_keys": list(core.SHAPE_KEYS),
+        "room_keys": list(core.ROOM_KEYS),
+        "room_ranges": acoustics.ROOM_RANGES,
+        "default_room": default_room(),
         "preset_seed_pool": modify_brir.PRESET_SEED_POOL,
         "layouts": [{"name": name, "n_channels": spec.n_channels, "speakers": [s.name for s in spec.speakers]}
                     for name, spec in layouts.BUILTIN_LAYOUTS.items()],
@@ -351,6 +395,8 @@ class Handler(BaseHTTPRequestHandler):
         server = self.server
         if path == "/api/preview":
             self._json(200, server.preview.build(data.get("config")))
+        elif path == "/api/design-room":
+            self._json(200, server.preview.design(data))
         elif path == "/api/inspect":
             self._json(200, server.jobs.start_inspect(data))
         elif path == "/api/run":

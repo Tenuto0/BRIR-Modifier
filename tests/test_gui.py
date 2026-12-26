@@ -396,6 +396,11 @@ def test_preview_matches_core():
     def expected(power):
         return 10 * np.log10(np.maximum(power / 1000.0, 1e-12))
 
+    def sample(power, index):
+        out = np.zeros(len(index))
+        out[index < len(power)] = power[index[index < len(power)]]
+        return out
+
     def indices(t_ms):
         return np.rint(np.asarray(t_ms) * core.FS / 1000).astype(int)
 
@@ -412,11 +417,18 @@ def test_preview_matches_core():
             cfg = core.ShapeConfig(**values)
             trans = core.solve_transition(cfg.early_db, cfg.late_db, cfg)
             t, low_t = indices(reply["t_ms"]), indices(reply["low_t_ms"])
-            check(350 <= len(t) <= 450 and t[0] == 0 and t[-1] == core.ms(1000), f"가로축이 다름: {len(t)}")
-            check(low_t[0] == core.ms(cfg.early_end_ms) and low_t[-1] == core.ms(1000), "저역 가로축이 다름")
-            pairs = (("current_db", expected(trans["P_target"][t])),
-                     ("default_db", expected(base_trans["P_target"][t])),
-                     ("low_db", expected(trans["P_late"][low_t] * core.lin(cfg.low_rel_db))))
+            check(len(t) == 467 and t[0] == 0 and t[400] == core.ms(1000) and t[-1] == core.ms(2650),
+                  f"가로축이 다름: {len(t)}")
+            check(np.all(np.diff(t) > 0), "가로축이 증가하지 않음")
+            check(len(low_t) == 447 and low_t[0] == core.ms(cfg.early_end_ms) and low_t[380] == core.ms(1000)
+                  and low_t[-1] == core.ms(2650) and np.all(np.diff(low_t) > 0), "저역 가로축이 다름")
+            beyond = t >= len(trans["P_target"])
+            check(beyond.any() and np.allclose(np.asarray(reply["current_db"])[beyond], -120.0)
+                  and np.allclose(np.asarray(reply["hf_8k_db"])[beyond], -120.0),
+                  "STANDARD 길이 뒤가 바닥값이 아님")
+            pairs = (("current_db", expected(sample(trans["P_target"], t))),
+                     ("default_db", expected(sample(base_trans["P_target"], t))),
+                     ("low_db", expected(sample(trans["P_late"], low_t) * core.lin(cfg.low_rel_db))))
             for key, want in pairs:
                 got = np.asarray(reply[key])
                 check(got.shape == want.shape, f"{key} 길이가 다름")
@@ -629,6 +641,66 @@ def test_default_shape():
         check(got == dict(dataclasses.asdict(core.ShapeConfig()), **old), f"구버전 설정 보완이 다름: {got}")
 
 
+def test_room_designer():
+    default = dataclasses.asdict(core.ShapeConfig())
+    with running_server() as (_, client):
+        boot = client.get("/api/bootstrap")
+        check(boot["room_keys"] == list(core.ROOM_KEYS), f"room_keys: {boot['room_keys']}")
+        check(boot["room_ranges"] == {k: list(v) for k, v in acoustics.ROOM_RANGES.items()},
+              f"room_ranges: {boot['room_ranges']}")
+        start = {"width_m": 19.0, "depth_m": 19.0, "height_m": 7.6, "distance_m": 3.8, "reverb_s": 1.0}
+        check(boot["default_room"] == start, f"default_room: {boot['default_room']}")
+
+        def design(changes=None, config=default, expect=200):
+            return client.post("/api/design-room", {"room": dict(start, **(changes or {})), "config": config},
+                               expect=expect)
+
+        def consistent(reply):
+            check(set(reply) == {"config", "preview", "achieved_distance_m", "saturated", "notes"},
+                  f"응답 키: {set(reply)}")
+            check(reply["config"] == reply["preview"]["normalized_config"], "config와 preview가 다름")
+            check(len(reply["preview"]["t_ms"]) == 467, "preview 축이 다름")
+
+        reply = design(config=dict(default, workers=2, low_rel_db=-9.0))
+        consistent(reply)
+        config = reply["config"]
+        check([config[k] for k in core.ROOM_KEYS] == [19.0, 19.0, 7.6], f"공간 치수: {config}")
+        check(config["workers"] == 2 and config["low_rel_db"] == -9.0, "설계 대상이 아닌 값이 바뀜")
+        check(not reply["saturated"] and abs(reply["achieved_distance_m"] - 3.8) < 0.15,
+              f"기본 공간: {reply['achieved_distance_m']}")
+        check(reply["preview"]["is_default_profile"] is False, "명시 공간이 기본 프로필로 판정됨")
+
+        # 초기 반사가 상한에 걸리면 남은 에너지를 후기에 실어 거리를 유지한다
+        reply = design({"width_m": 12, "depth_m": 12, "height_m": 4, "distance_m": 8, "reverb_s": 0.5})
+        consistent(reply)
+        check(reply["config"]["early_db"] == core.CONFIG_RANGES["early_db"][1] and not reply["saturated"]
+              and abs(reply["achieved_distance_m"] - 8) < 0.15, f"에너지 재분배: {reply['achieved_distance_m']}")
+
+        reply = design({"width_m": 10, "depth_m": 10, "height_m": 3, "distance_m": 12, "reverb_s": 0.25})
+        consistent(reply)
+        check(reply["saturated"] is True and reply["achieved_distance_m"] < 11 and reply["notes"],
+              f"포화: {reply['saturated']} {reply['achieved_distance_m']} {reply['notes']}")
+
+        for label, changes in (("대각선 초과", {"width_m": 5, "depth_m": 5, "distance_m": 15}),
+                               ("범위 밖", {"reverb_s": 3.0}), ("문자열", {"width_m": "19"}),
+                               ("누락", {"height_m": None})):
+            error = design(changes, expect=422)
+            check(error["code"] == "invalid_room" and error["field"] == "room", f"{label}: {error}")
+        error = client.post("/api/design-room", {"room": [], "config": default}, expect=400)
+        check(error["field"] == "room", f"room 타입: {error}")
+
+        reply = design({"reverb_s": 2.2})
+        consistent(reply)
+        preview = reply["preview"]
+        check(preview["t_ms"][-1] >= 2500 and preview["room_metrics"]["ir_duration_s"] > 2.5,
+              f"LONG 길이: {preview['room_metrics']['ir_duration_s']}")
+        check(preview["current_db"][preview["t_ms"].index(2500.0)] > -119, "LONG 곡선이 2.5 s에서 바닥값")
+
+        explicit = dict(default, room_width_m=19.0, room_depth_m=19.0, room_height_m=7.6)
+        check(client.post("/api/preview", {"config": explicit})["is_default_profile"] is False,
+              "ROOM_KEYS만 바꾼 설정이 기본 프로필로 판정됨")
+
+
 def test_inspect_key_window():
     base = gui_jobs.make_inspect_key("in.wav", "auto", "auto", core.ShapeConfig())
     for change in ({"itdg_ms": 21.0}, {"early_end_ms": 62.0}, {"buildup_end_ms": 35.0}):
@@ -731,7 +803,7 @@ def test_update_check():
 
 
 TESTS = [test_update_check, test_security_and_mime, test_config_defaults_and_preservation, test_preview_matches_core,
-         test_default_shape, test_inspect_key_window,
+         test_default_shape, test_room_designer, test_inspect_key_window,
          test_exit_codes_and_corrupt_report, test_exclusive_copy_no_overwrite, test_cancel_workers2_cleanup,
          test_gui_cli_sha256_match, test_layout_candidates_and_renamed_30ch]
 

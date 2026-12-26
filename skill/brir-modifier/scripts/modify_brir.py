@@ -183,7 +183,8 @@ def parse_args(argv=None):
                    help=f"auto, {', '.join(layouts.BUILTIN_LAYOUTS)} 또는 JSON 경로")
     p.add_argument("--config", help="ShapeConfig JSON")
     for name in ("early-db", "late-db", "low-rel-db", "plateau-ms", "decay-t", "itdg-ms", "early-end-ms",
-                 "buildup-end-ms", "air-start-hz", "air-max-db", "early-peak-rel-db", "freq-decay"):
+                 "buildup-end-ms", "air-start-hz", "air-max-db", "early-peak-rel-db", "freq-decay",
+                 "room-width-m", "room-depth-m", "room-height-m"):
         p.add_argument(f"--{name}", type=float)
     p.add_argument("--early-mode", default="auto", choices=("auto", "shift", "ceil", "synthetic"))
     p.add_argument("--head", default="trim", choices=("trim", "full"))
@@ -207,7 +208,7 @@ def main(argv=None):
         if workers is None and "workers" not in loaded:
             workers = core.recommended_workers()
         cfg = build_config(preset=args.preset, loaded=loaded, workers=workers,
-                           **{key: getattr(args, key) for key in core.SHAPE_KEYS})
+                           **{key: getattr(args, key) for key in core.SHAPE_KEYS + core.ROOM_KEYS})
         if args.inspect:
             prep = prepare(args.input, args.layout, args.early_mode, cfg)
             print(json.dumps(inspection(prep), ensure_ascii=False, indent=1, allow_nan=False))
