@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 드라이함, 방이 작음 | `--late-db -5` | `--decay-t 0.85` |
 | 잔향 과다, 명료도 저하 | `--late-db -8` | `--decay-t 0.6` |
-| 탁함, 저역 과다 | `--low-rel-db -9` | `--late-db -7` |
+| 탁함, 저역 과다 | `--late-db -8` | `--low-rel-db`를 올렸다면 `-12`까지 내림 |
 | 사이드가 가깝게 붙음 | `--early-db -4` | `--late-db -5` |
 | 꼬리가 짧음 / 김 | `--decay-t` 올림 / 내림 | |
 | 중간이 꺾임(게이트 느낌) | `--decay-t 0.9` | `--plateau-ms 160` |
@@ -24,7 +24,7 @@
 | --- | --- | --- | --- |
 | `--early-db` | `early_db` | -5.0 | -12 ~ -2 |
 | `--late-db` | `late_db` | -6.0 | -15 ~ -2 |
-| `--low-rel-db` | `low_rel_db` | -7.0 | -12 ~ -2 |
+| `--low-rel-db` | `low_rel_db` | -12.0 | -12 ~ -2 |
 | `--plateau-ms` | `plateau_ms` | 200 | 80 ~ 350 |
 | `--decay-t` | `decay_t` | 0.72 | 0.35 ~ 1.5 |
 | `--itdg-ms` | `itdg_ms` | 20 | 18 ~ 25 |
@@ -38,7 +38,7 @@
 
 ## 공간 프로필
 
-`--profile default`(Medium Hall, 기본), `--profile large_hall_5m`(Large Hall) 또는 `--profile large_theater`(Large Theater). `large_hall_5m`은 `early_db -3.5`, `late_db -5.6`, `itdg_ms 22`, `early_end_ms 60`, `buildup_end_ms 50`, `air_max_db -3`, `early_peak_rel_db -8`이다. `large_theater`는 `early_db -5`, `late_db -7`, `low_rel_db -12`, `plateau_ms 170`, `itdg_ms 22`, `early_end_ms 60`, `buildup_end_ms 50`, `air_max_db -3`, `early_peak_rel_db -8`이다.
+`--profile default`(Medium Hall, 기본), `--profile large_hall_5m`(Large Hall) 또는 `--profile large_theater`(Large Theater). `large_hall_5m`은 `early_db -3.5`, `late_db -5.6`, `itdg_ms 22`, `early_end_ms 60`, `buildup_end_ms 50`, `air_max_db -3`, `early_peak_rel_db -8`이다. `large_theater`는 `early_db -5`, `late_db -7`, `plateau_ms 170`, `itdg_ms 22`, `early_end_ms 60`, `buildup_end_ms 50`, `air_max_db -3`, `early_peak_rel_db -8`이다.
 
 실패하기 어려운 시작 범위: `early_db` -7~-3, `late_db` -10~-4, `plateau_ms` 150~250, `decay_t` 0.5~1.0. 범위 안이어도 `target` 검증은 미달할 수 있다.
 

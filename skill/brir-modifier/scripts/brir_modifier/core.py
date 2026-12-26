@@ -112,7 +112,7 @@ class ShapeConfig:
 
     early_db: float = -5.0
     late_db: float = -6.0
-    low_rel_db: float = -7.0
+    low_rel_db: float = -12.0
     plateau_ms: float = 200.0
     decay_t: float = 0.72
     itdg_ms: float = 20.0
@@ -156,7 +156,7 @@ class ShapeConfig:
     @property
     def is_default_profile(self) -> bool:
         # air_start_hz는 air_max_db가 0이면 쓰이지 않으므로 보지 않는다
-        return (self.early_db == -5.0 and self.late_db == -6.0 and self.low_rel_db == -7.0
+        return (self.early_db == -5.0 and self.late_db == -6.0 and self.low_rel_db == -12.0
                 and self.plateau_ms == 200.0 and self.decay_t == 0.72 and self.uses_legacy_early
                 and self.early_peak_rel_db == -8.5)
 

@@ -15,7 +15,7 @@ PROFILES = (
         "reverb_time": "T60 0.86 s",
         "note": "등가 공간 추정치 · 잔향 시간은 기준 9.1.4 입력 실측(500 Hz~2 kHz, 13ch 평균)",
         "config": {
-            "early_db": -5.0, "late_db": -6.0, "low_rel_db": -7.0,
+            "early_db": -5.0, "late_db": -6.0, "low_rel_db": -12.0,
             "plateau_ms": 200.0, "decay_t": 0.72,
             "itdg_ms": 20.0, "early_end_ms": 50.0, "buildup_end_ms": 0.0,
             "air_start_hz": 4000.0, "air_max_db": 0.0, "early_peak_rel_db": -8.5,
@@ -29,7 +29,7 @@ PROFILES = (
         "reverb_time": "T60 0.84 s",
         "note": "Test 3 기준 · 등가 공간 추정치 · 잔향 시간은 기준 9.1.4 입력 실측(500 Hz~2 kHz, 13ch 평균)",
         "config": {
-            "early_db": -3.5, "late_db": -5.6, "low_rel_db": -7.0,
+            "early_db": -3.5, "late_db": -5.6, "low_rel_db": -12.0,
             "plateau_ms": 200.0, "decay_t": 0.72,
             "itdg_ms": 22.0, "early_end_ms": 60.0, "buildup_end_ms": 50.0,
             "air_start_hz": 4000.0, "air_max_db": -3.0, "early_peak_rel_db": -8.0,
