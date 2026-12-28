@@ -67,7 +67,7 @@ def prepare(input_path, layout_arg="auto", early_mode="auto", config=None):
     noise_floor = brir_io.estimate_noise_floor(x, fs, speakers, t0s_orig)
     violations = layouts.check_track_swap(x, fs, layout, t0s_orig)
     lfe_info = layouts.analyze_lfe(x, layout)
-    x_core, meta = brir_io.normalize_to_core(x, fs, layout, speakers)
+    x_core, meta = brir_io.normalize_to_core(x, fs, layout, speakers, n_out=core.ir_spec(cfg).n_out)
     t0s = {sp.name: brir_io.speaker_t0(x_core, sp) for sp in speakers}
     early = early_fallback.classify_early_modes(x_core, speakers, t0s, noise_floor, cfg.early_db, early_mode,
                                                 target_width_ms=cfg.window.effective_width_ms)
@@ -145,7 +145,7 @@ def shape_file(input_path, output_path, *, layout_arg="auto", config=None, early
 
     result = core.run_core(
         prep["x_core"], prep["t0s"], cfg, progress, layout=loaded.layout, early_modes=prep["early"]["modes"],
-        noise_floor_info=prep["noise_floor"], lfe_info=prep["lfe_info"], canonical_input=meta.is_exact_canonical)
+        noise_floor_info=prep["noise_floor"], lfe_info=prep["lfe_info"])
     verification = verify.verify(result, progress)
 
     y48 = result.out_f32 if meta.is_exact_canonical else result.out_f64

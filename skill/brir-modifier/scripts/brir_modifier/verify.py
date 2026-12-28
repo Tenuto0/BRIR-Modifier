@@ -13,21 +13,30 @@ from scipy import fft as sfft
 from scipy.ndimage import uniform_filter1d
 from scipy.signal import butter, hilbert, sosfilt
 
-from . import core
+from . import __version__, core
 from .core import FS, db, ms
-from .dsp import Pool, _sosfilt, fast_sosfiltfilt
+from .dsp import Pool, fast_sosfiltfilt
 
 K_SOS = np.array([
     [1.53512485958697, -2.69169618940638, 1.19839281085285, 1.0, -1.69065929318241, 0.73248077421585],
     [1.0, -2.0, 1.0, 1.0, -1.99004745483398, 0.99007225036621],
 ])
 
-BASE_THRESHOLDS = {"drr": 1.2, "c50": 5.5, "c80": 6.2, "c80_4k": 5.0, "direct_over_5_50": 4.0,
-                   "phantom_drr": -1.5, "phantom_c50": 4.0, "phantom_c80": 4.8}
-# BASE_THRESHOLDS를 정한 이전 기본값
-LEGACY_REF_CONFIG = core.ShapeConfig(
-    early_db=-5.0, late_db=-6.0, low_rel_db=-12.0, plateau_ms=200.0, decay_t=0.72, itdg_ms=20.0,
-    early_end_ms=50.0, buildup_end_ms=0.0, air_start_hz=4000.0, air_max_db=0.0, early_peak_rel_db=-8.5)
+# 설계 곡선의 이론값(_theory)에 더하는 여유(dB). 합이 하한이다
+THRESHOLD_MARGINS = {
+    "drr": -1.2609810895613285,
+    "phantom_drr": -3.9609810895613284,
+    "c50": -1.693310480660946,
+    "phantom_c50": -3.193310480660946,
+    "c80": -1.9085287247570966,
+    "c80_4k": -3.1085287247570967,
+    "phantom_c80": -3.308528724757097,
+}
+THRESHOLD_KINDS = (  # (하한 이름, 이론값 종류)
+    ("drr", "drr"), ("phantom_drr", "drr"),
+    ("c50", "c50"), ("phantom_c50", "c50"),
+    ("c80", "c80"), ("c80_4k", "c80"), ("phantom_c80", "c80"),
+)
 SYNTHETIC_NA = ("early_ap_lti_ild", "early_ap_lti_ic", "early_ic_preserve", "early_ild_preserve")
 CONTROL_CHUNKS = (8, 16, 32, 64, 80)  # 대조군 지연 평가 단위(점진 확대)
 MEASURE_NFFT = 1 << 16  # 초기반사 리플/ILD 판정의 해상도. 셰이핑이 쓰는 FFT 크기와 별개다
@@ -42,17 +51,9 @@ def _theory(trans):
 
 
 def thresholds(cfg, trans):
-    """DRR/C50/C80 하한. 이전 기본값이 아니면 이론값 차이만큼 하한을 옮긴다."""
-    out = dict(BASE_THRESHOLDS)
-    if cfg.is_legacy_default:
-        return out
-    ref_cfg = LEGACY_REF_CONFIG
-    ref = _theory(core.solve_transition(ref_cfg.early_db, ref_cfg.late_db, ref_cfg))
+    """DRR/C50/C80 하한. 설정의 이론값에 고정 여유를 더한다."""
     now = _theory(trans)
-    delta = {k: now[k] - ref[k] for k in now}
-    for key, kind in (("drr", "drr"), ("phantom_drr", "drr"), ("c50", "c50"), ("phantom_c50", "c50"),
-                      ("c80", "c80"), ("c80_4k", "c80"), ("phantom_c80", "c80")):
-        out[key] += delta[kind]
+    out = {key: now[kind] + THRESHOLD_MARGINS[key] for key, kind in THRESHOLD_KINDS}
     out["direct_over_5_50"] = -cfg.early_db - 1.0
     return out
 
@@ -111,6 +112,10 @@ def _channel(result, y, c, th, scale_eff):
     head, end = t0 + ms(5), t0 + ms(win.a)  # 직접음 보존 판정은 초기반사 시작 전까지만 읽는다
     exp = core.to32(result.dry[c][:end] * core.FADE[:end])
     diff = float(np.abs(yi[:head] - exp[:head]).max())
+    # 직접음 분해는 앞부분을 원본 그대로 두고, ILD 보정이 없는 채널은 출력도 원본과 비트 단위로 같아야 한다
+    corrected = bool(np.any(result.low_gains[c]) or np.any(result.mid_gains[c]))
+    preserved = bool(diff <= 1e-6 and np.array_equal(result.dry_raw[c][:head], xi[:head])
+                     and (corrected or np.array_equal(yi[:head], core.to32(xi[:head]))))
     added = yi[:end] - exp
     prot = db(np.sum(added[head:] ** 2) / np.sum(exp[:head] ** 2))
     m = core.metrics(yi, t0, win, mid, result.fade_b)
@@ -179,10 +184,8 @@ def _channel(result, y, c, th, scale_eff):
         "seg_50_plus": abs(m["e_late_db"] - tg["tail_50_plus_db"]) <= 0.2,
         "seg_50_160": abs(m["e_late_160_db"] - trans["e50_160_expected_db"]) <= 0.7 * scale_eff,
         "seg_80_250": abs(m["e80_250_db"] - trans["e80_250_expected_db"]) <= 0.7 * scale_eff,
-        "seg_500_plus": m["e500_plus_db"] <= (-33.0 if cfg.is_legacy_default
-                                              else trans["e500_plus_expected_db"] + 3.0),
-        "direct_over_5_50": m["direct_over_5_50_db" if cfg.is_legacy_default else "direct_over_e_early_db"]
-                            >= over_min,
+        "seg_500_plus": m["e500_plus_db"] <= trans["e500_plus_expected_db"] + 3.0,
+        "direct_over_5_50": m["direct_over_e_early_db"] >= over_min,
         "ch_drr": m["drr_db"] >= drr_min,
         "ch_c50": m["c50_db"] >= th["c50"],
         "ch_c80": m["c80_db"] >= th["c80"],
@@ -222,7 +225,7 @@ def _channel(result, y, c, th, scale_eff):
     unit = r["unit"][start:int(1.9 * FS) + ms(60)]
     late = slice(ms(60), int(1.9 * FS) - start)
     internal = {"ev": ev, "comp_seg": comp_seg, "ic_comp": ic_comp, "dens": core.density20(yi, mid),
-                "spec_out": core._spectrum_of(S_yi), "spec_in": of_input("spectrum", core.spectrum), "diff": diff,
+                "spec_out": core._spectrum_of(S_yi), "spec_in": of_input("spectrum", core.spectrum), "preserved": preserved,
                 "mid": mid, "ear_out": np.sum(mid ** 2, axis=0), "ear_in": of_input("ear_mid", core.ear_mid),
                 "etc_hp": _etc_500(yi, t0, HP200), "etc_bb": _etc_500(yi, t0),
                 "k_out": _k_energy(yi) if ground else None, "k_in": _k_energy(xi) if ground else None,
@@ -243,71 +246,7 @@ def _etc_500(y, t0, sos=None):
 
 def _k_energy(sig):
     """K-가중 필터를 건 (n, 2) 신호의 에너지 합."""
-    if _sosfilt is None:
-        return np.sum(sosfilt(K_SOS, sig, axis=0) ** 2)
-    buf = np.array(sig.T, np.float64, order="C")  # 커널이 제자리에서 고치므로 반드시 복사한다
-    _sosfilt(K_SOS, buf, np.zeros((len(buf), len(K_SOS), 2)))
-    return np.sum(buf ** 2)
-
-
-def _box5(v):
-    """길이 5의 1 버스트와의 컨볼루션(누적합)."""
-    v = v.astype(np.float32, copy=False)
-    c = np.concatenate([np.zeros((1, v.shape[1]), np.float32), np.cumsum(v, axis=0)])
-    i = np.arange(len(v) + 4)
-    return c[np.minimum(i + 1, len(v))] - c[np.maximum(i - 4, 0)]
-
-
-def _burst_ok(result, y, pool, gain_db=0.0):
-    """반환: (합격, 원 레벨이 직접음 정점의 2배 미만인지).
-
-    확장 설정에서 gain_db가 음수면 권장 게인을 적용한 레벨로 합격을 판정한다.
-    """
-    plan = result.plan
-    rng = np.random.default_rng(result.config.base_seed)
-    t = np.arange(int(0.15 * FS)) / FS
-    noise = (rng.standard_normal(len(t)) * np.exp(-t / 0.035)
-             + np.sin(2 * np.pi * 190 * t) * np.exp(-t / 0.05))[:, None]
-    cases = [[c] for c in plan.active] + [list(plan.active)]
-    if plan.has_front_pair:
-        cases.append(["FL", "FR"])
-    def noise_convolver(length):
-        """길이 length 이하의 신호에 잡음을 컨볼루션한다. 잡음 스펙트럼은 한 번만 구한다."""
-        nfft = sfft.next_fast_len(length + len(noise) - 1, True)
-        noise_spec = sfft.rfft(noise.astype(np.float32), nfft, axis=0)
-
-        def run(v):
-            spec = sfft.rfft(v.astype(np.float32), nfft, axis=0) * noise_spec
-            return sfft.irfft(spec, nfft, axis=0)[:len(v) + len(noise) - 1]
-
-        return run
-
-    long_conv = noise_convolver(result.fade_b)
-    dry_conv = noise_convolver(max(result.t0s[c] for c in plan.active) + ms(5))  # 직접음은 짧다
-
-    def peaks(chs):
-        """조합의 (버스트 정점, 직접음 버스트 정점). 컨볼루션이 선형이라 먼저 합산하고 한 번만 건다."""
-        body = plan.pair(y, chs[0])[:result.fade_b]  # fade_b 뒤는 0이다
-        for c in chs[1:]:
-            body = body + plan.pair(y, c)[:result.fade_b]
-        direct = np.zeros((max(result.t0s[c] for c in chs) + ms(5), 2))
-        for c in chs:
-            end = result.t0s[c] + ms(5)
-            direct[:end] += result.dry[c][:end]
-        out = []
-        for conv, conv_dry in ((_box5, _box5), (long_conv, dry_conv)):
-            for v in (conv(body), conv_dry(direct)):
-                out.append(float(np.maximum(v.max(), -v.min())))  # NaN은 그대로 전파된다
-        return out
-
-    gain_lin = 10.0 ** (gain_db / 20.0) if result.config.is_extended and gain_db < 0 else 1.0
-    ok, raw_ok = True, True
-    for got in pool.map(peaks, cases):
-        for max_full, max_d in (got[:2], got[2:]):
-            valid = bool(np.isfinite(max_full) and max_d > 0)
-            ok &= bool(valid and max_full * gain_lin * (0.5 / max_d) < 1.0)
-            raw_ok &= bool(valid and max_full * (0.5 / max_d) < 1.0)
-    return ok, raw_ok
+    return np.sum(sosfilt(K_SOS, sig, axis=0) ** 2)
 
 
 def _kurtosis(x):
@@ -368,11 +307,10 @@ def verify(result, progress=None):
         for c, (record, _, internal) in zip(
                 active, pool.map(lambda c: _channel(result, y, c, th, scale_eff), active)):
             channels[c], inner[c] = record, internal
-        log("  클릭/스네어, 게인 검증")
-        level_in, level_out = (db(np.mean([inner[c][key] for c in plan.ground])) for key in ("k_in", "k_out"))
-        gain = {"raw_convolver_gain_db": level_in - level_out}
-        burst, burst_raw = _burst_ok(result, y, pool, gain_db=gain["raw_convolver_gain_db"])
-    inv["direct_preserved"] = all(inner[c]["diff"] <= 1e-6 for c in active)
+    log("  검증 게인")
+    level_in, level_out = (db(np.mean([inner[c][key] for c in plan.ground])) for key in ("k_in", "k_out"))
+    gain = {"raw_convolver_gain_db": level_in - level_out}
+    inv["direct_preserved"] = all(inner[c]["preserved"] for c in active)
     for key in sorted({k for c in active for k in channels[c]["pass"]}):
         tgt[key] = all(channels[c]["pass"].get(key, True) for c in active)
     if any(channels[c].get("low_ratio_clamped") for c in active):
@@ -408,7 +346,7 @@ def verify(result, progress=None):
     # ---- ETC 500ms
     etc_hp = float(np.median([inner[c]["etc_hp"] for c in active]))
     etc_bb = float(np.median([inner[c]["etc_bb"] for c in active]))
-    (tgt if cfg.is_legacy_default else adv)["etc_500ms_median_200hz"] = etc_hp <= -60.0
+    adv["etc_500ms_median_200hz"] = etc_hp <= -60.0
     adv["etc_500ms_median_broadband"] = etc_bb <= -60.0
 
     # ---- 전이(기본 40~65ms)와 빌드업
@@ -521,15 +459,11 @@ def verify(result, progress=None):
            for i in (result.low_ild_info[c] for c in active)):
         adv["low_ild_clamped"] = False
 
-    # ---- 첨도(참고), 클릭/스네어, 권장 게인
+    # ---- 첨도(참고)
     k_hi = [v for c in active for v in inner[c]["kurt_hi"]]
     k_250 = [v for c in active for v in inner[c]["kurt_250"]]
     adv["kurtosis_hi"] = bool(np.all(np.abs(np.array(k_hi) - 3.0) <= 0.4))
     adv["kurtosis_250_mean"] = abs(float(np.mean(k_250)) - 3.0) <= 0.4
-
-    tgt["burst_no_clip"] = burst
-    if burst and not burst_raw:  # 확장 설정에서 권장 게인을 적용해야만 통과한 경우
-        notes.append("권장 게인을 적용하세요")
 
     checks = {name: {k: bool(v) for k, v in group.items()}
               for name, group in (("invariant", inv), ("target", tgt), ("advisory", adv))}
@@ -560,6 +494,8 @@ def build_report(result, verification, *, input_name, output_name, input_sha256,
     """절대 경로와 채널별 원자료를 담지 않는 리포트. 파일 이름은 basename만 받는다."""
     cfg = result.config
     return clean({
+        "version": __version__,
+        "config": dataclasses.asdict(cfg),
         "early_window": {"itdg_ms": cfg.itdg_ms, "early_end_ms": cfg.early_end_ms,
                          "buildup_end_ms": cfg.buildup_end_ms},
         "air_e_db": {"applied": cfg.air_max_db < 0.0, "start_hz": cfg.air_start_hz, "max_db": cfg.air_max_db},

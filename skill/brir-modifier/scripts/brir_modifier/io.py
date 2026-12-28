@@ -1,4 +1,4 @@
-"""입력 로드, 잡음 바닥 측정, 48kHz/t0=1149/N=98646 정규화와 역정규화, 출력 저장."""
+"""입력 로드, 잡음 바닥 측정, 48kHz/t0=1149/N=98646 또는 n_out 정규화와 역정규화, 출력 저장."""
 from __future__ import annotations
 
 import hashlib
@@ -199,7 +199,11 @@ def load_input(path, layout_arg="auto"):
 
 
 def estimate_noise_floor(x_orig, fs_in, active_speakers, t0s_orig):
-    """패딩과 리샘플 전 원본에서 500Hz~2kHz 잡음 바닥을 잰다. 평평하지 않으면 unknown."""
+    """패딩과 리샘플 전 원본에서 500Hz~2kHz 잡음 바닥을 잰다.
+
+    끝쪽 50ms 창과 그보다 125ms 앞선 50ms 창의 에너지를 비교한다. 차이가 1dB를 넘거나(감쇠 중인 잔향)
+    t0+50ms 뒤에 두 창이 들어갈 길이(175ms)가 없으면 unknown이다.
+    """
     sos = bp_sos(500, 2000, fs_in)
     channels = {}
     for sp in active_speakers:
@@ -208,17 +212,16 @@ def estimate_noise_floor(x_orig, fs_in, active_speakers, t0s_orig):
         valid_end = int(nonzero[-1]) + 1
         t0 = t0s_orig[sp.name]
         start = t0 + ms(50, fs_in)
-        w = ms(25, fs_in)
-        if valid_end - 2 * w < start:
-            w = int((valid_end - start) * 0.2) // 2
+        w = ms(50, fs_in)
+        gap = ms(125, fs_in)  # 두 창의 중심 간 거리
         entry = {"noise_floor_density_per_ms": None, "rel_direct_per_ms": None}
         channels[sp.name] = entry
-        if w < ms(10, fs_in):
+        if valid_end - (gap + w) < start:
             continue
         margin = ms(50, fs_in)  # 잘라 거를 때 필터 과도 응답이 가라앉는 여유
-        first = max(0, valid_end - 2 * w - margin)
+        first = max(0, valid_end - gap - w - margin)
         f = sosfiltfilt(sos, pair[first:valid_end], axis=0)
-        e1 = float(np.sum(f[-2 * w:-w] ** 2) / 2)
+        e1 = float(np.sum(f[-(gap + w):-gap] ** 2) / 2)
         e2 = float(np.sum(f[-w:] ** 2) / 2)
         if e1 <= 0 or e2 <= 0 or abs(10 * np.log10(e1 / e2)) > 1.0:
             continue
@@ -232,8 +235,15 @@ def estimate_noise_floor(x_orig, fs_in, active_speakers, t0s_orig):
     return {"status": status, "channels": channels}
 
 
-def normalize_to_core(x_in, fs_in, layout, active_speakers):
-    """(N_in, C)를 48kHz, min t0 = 1149, 길이 98646으로 만든다. 반환: (x_core, NormMeta)."""
+def normalize_to_core(x_in, fs_in, layout, active_speakers, n_out=N_CORE):
+    """(N_in, C)를 48kHz, min t0 = 1149, 길이 n_out(기본 98646)으로 만든다. 반환: (x_core, NormMeta).
+
+    이미 표준 정규형(48kHz, min t0 = 1149, 길이 98646)인 입력은 n_out과 무관하게 그대로 반환하며,
+    run_core가 spec.n_out까지 0으로 채운다.
+    """
+    target_n = int(n_out)
+    if target_n < N_CORE:
+        raise ValueError(f"n_out은 {N_CORE} 이상이어야 합니다: {target_n}")
     if not active_speakers:
         raise ValueError("신호가 있는 방향 채널이 없습니다")
     min_t0_in = min(speaker_t0(x_in, sp) for sp in active_speakers)
@@ -265,18 +275,18 @@ def normalize_to_core(x_in, fs_in, layout, active_speakers):
             meta.advisories.append(f"앞부분 절단 구간의 에너지가 직접음 대비 {rel:.1f} dB입니다")
         x48 = x48[cut:]
 
-    if len(x48) > N_CORE:
+    if len(x48) > target_n:
         sos = butter(4, [20, 120], "bandpass", fs=FS_CORE, output="sos")
         low = sosfiltfilt(sos, x48, axis=0)
         total = float(np.sum(low ** 2))
         if total > 0:
-            meta.tail_cut_20_120_db = db(np.sum(low[N_CORE:] ** 2) / total)
+            meta.tail_cut_20_120_db = db(np.sum(low[target_n:] ** 2) / total)
             if meta.tail_cut_20_120_db > -30:
                 meta.advisories.append(
                     f"길이 절단으로 버린 20~120Hz 에너지가 {meta.tail_cut_20_120_db:.1f} dB입니다")
-        x48 = x48[:N_CORE]
-    elif len(x48) < N_CORE:
-        x48 = np.vstack([x48, np.zeros((N_CORE - len(x48), x48.shape[1]))])
+        x48 = x48[:target_n]
+    elif len(x48) < target_n:
+        x48 = np.vstack([x48, np.zeros((target_n - len(x48), x48.shape[1]))])
     return np.ascontiguousarray(x48), meta
 
 

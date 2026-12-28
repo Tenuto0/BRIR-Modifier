@@ -9,8 +9,10 @@ import functools
 import hashlib
 import itertools
 import json
+import math
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -22,17 +24,23 @@ sys.path.insert(0, os.path.join(builder_root, "skill", "brir-modifier", "scripts
 
 import numpy as np  # noqa: E402
 import soundfile as sf  # noqa: E402
-from scipy.signal import butter, lfilter, sosfiltfilt  # noqa: E402
+from scipy.signal import butter, lfilter, sosfiltfilt, sosfreqz  # noqa: E402
 from scipy.special import eval_legendre, spherical_jn, spherical_yn  # noqa: E402
 
 import modify_brir  # noqa: E402
-from brir_modifier import acoustics, core, early_fallback, layouts, verify  # noqa: E402
+from brir_modifier import __version__, acoustics, core, early_fallback, layouts, verify  # noqa: E402
 from brir_modifier import io as brir_io  # noqa: E402
+from brir_modifier.dsp import bp_sos  # noqa: E402
 
+ABX_SCRIPT = os.path.join(builder_root, "tools", "make_abx.py")
 FS = 48000
 GROUND = ["FL", "FR", "FC", "BL", "BR", "SL", "SR", "WL", "WR"]
 CEIL = ["TFL", "TFR", "TBL", "TBR"]
 LAYOUT_51 = layouts.BUILTIN_LAYOUTS["5.1-12ch"]
+# 빌드업과 공기 흡수가 없는 처리 경로용 설정(이전 기본값과 같은 음향 값)
+NO_BUILDUP_CONFIG = core.ShapeConfig(
+    early_db=-5.0, late_db=-6.0, low_rel_db=-12.0, plateau_ms=200.0, decay_t=0.72, itdg_ms=20.0,
+    early_end_ms=50.0, buildup_end_ms=0.0, air_start_hz=4000.0, air_max_db=0.0, early_peak_rel_db=-8.5)
 
 
 def check(condition, message):
@@ -117,8 +125,7 @@ def prepare_core(x, fs, layout):
 def run_prepared(prep, config=None):
     return core.run_core(
         prep["x"], prep["t0s"], quick_config() if config is None else config, log, layout=prep["layout"],
-        early_modes=prep["modes"], noise_floor_info=prep["noise_floor"],
-        canonical_input=prep["meta"].is_exact_canonical)
+        early_modes=prep["modes"], noise_floor_info=prep["noise_floor"])
 
 
 @functools.lru_cache(maxsize=None)
@@ -164,15 +171,13 @@ def test_ref_profiles():
     failed = {}
     workers = core.recommended_workers()
     configs = {"default": core.ShapeConfig(workers=workers),
-               "legacy": dataclasses.replace(verify.LEGACY_REF_CONFIG, workers=workers),
+               "no_buildup": dataclasses.replace(NO_BUILDUP_CONFIG, workers=workers),
                "expand": core.ShapeConfig(base_seed=20261226, workers=workers),
                "low_ild": core.ShapeConfig(low_ild=True, workers=workers)}
     with tempfile.TemporaryDirectory() as tmp:
         for name, cfg in configs.items():
             report, result = modify_brir.shape_file(ref_input, os.path.join(tmp, f"{name}.wav"), config=cfg,
                                                     progress=log)
-            if name == "legacy":
-                check(result.low_repr_mode == "reference_fixed", f"low_repr_mode: {result.low_repr_mode}")
             pools = [x["pool_evaluated"] for x in result.early_seed_selection if "selected_seeds" in x]
             if name in ("default", "low_ild"):  # 기본 시드는 지연 확장 없이 기존 선택을 유지한다
                 check(pools and set(pools) == {12}, f"기본 시드의 pool_evaluated: {pools}")
@@ -210,7 +215,7 @@ def test_short_t0():
     check(abs(onset_of(out["full"], LAYOUT_51) - 1149) <= 2, "full 출력의 t0가 다름")
 
 
-def _response_db(column, fs, freqs=(500, 1000, 2000, 4000, 8000)):
+def _response_db(column, fs, freqs=(500, 1000, 2000, 4000, 8000, 16000)):
     nz = np.nonzero(column)[0]
     n = np.arange(nz[0], nz[-1] + 1)
     return np.array([20 * np.log10(np.abs(np.sum(column[n] * np.exp(-2j * np.pi * f * n / fs)))) for f in freqs])
@@ -330,16 +335,99 @@ def test_truncated_300ms():
     check("synthetic" not in prep["modes"].values(), f"synthetic 오판: {prep['modes']}")
 
 
+def test_noise_floor_decay_and_flat():
+    # 잘린 잔향은 느리게 감쇠해도 잡음 바닥으로 인정하지 않는다
+    cases = [(t60, seconds) for t60 in (1.0, 1.5, 2.0, 2.5) for seconds in (0.25, 0.40, 0.60)] + [(1.5, 0.18)]
+    for t60, seconds in cases:
+        prep = prepare_core(make_brir(LAYOUT_51, seconds=seconds, rev_db=0.0, t60=t60), FS, LAYOUT_51)
+        wrong = {c: v for c, v in prep["noise_floor"]["channels"].items() if v["rel_direct_per_ms"] is not None}
+        check(not wrong, f"t60 {t60}, {seconds}s: 잔향을 잡음 바닥으로 인정함 {wrong}")
+        check("synthetic" not in prep["modes"].values(), f"t60 {t60}, {seconds}s: synthetic 오판 {prep['modes']}")
+
+    # 평탄한 잡음은 대부분 인정하고 밀도도 이론값과 맞는다
+    sigma = 10 ** (-50 / 20)
+    _, h = sosfreqz(bp_sos(500, 2000, FS), worN=4096, fs=FS)
+    expected_density = sigma ** 2 * (FS / 1000.0) * float(np.mean(np.abs(h) ** 4))  # sosfiltfilt는 |H|^2를 곱한다
+    base = make_brir(LAYOUT_51, seconds=1.6, rev_db=-3.0, t60=0.4)
+    speakers = LAYOUT_51.active_speakers(base)
+    cols = [i for sp in speakers for i in (sp.left_idx, sp.right_idx)]
+    entries = []
+    for seed in range(10):
+        x = base.copy()
+        x[:, cols] += sigma * np.random.default_rng([101, seed]).standard_normal((len(x), len(cols)))
+        t0s = {sp.name: brir_io.speaker_t0(x, sp) for sp in speakers}
+        entries += brir_io.estimate_noise_floor(x, FS, speakers, t0s)["channels"].values()
+    known = [v["noise_floor_density_per_ms"] for v in entries if v["rel_direct_per_ms"] is not None]
+    check(len(entries) == 50 and len(known) / len(entries) >= 0.80, f"평탄 잡음 인정 비율 {len(known)}/{len(entries)}")
+    error = 10 * np.log10(np.median(known) / expected_density)
+    print(f"    평탄 잡음 인정 {len(known)}/{len(entries)}, 밀도 중앙값 오차 {error:+.2f} dB")
+    check(abs(error) <= 2.0, f"잡음 밀도 오차 {error:+.2f} dB")
+
+
+def test_long_input_tail_preserved():
+    x = make_brir(LAYOUT_51, seconds=3.0, t60=0.5, rev_db=-3.0)
+    a, b, fade = int(round(2.055 * FS)), int(round(2.55 * FS)), core.ms(20)
+    burst = 0.02 * np.sin(2 * np.pi * 80 * np.arange(b - a) / FS)
+    ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(fade) / fade)
+    burst[:fade] *= ramp
+    burst[-fade:] *= ramp[::-1]
+    for sp in LAYOUT_51.active_speakers(x):
+        x[a:b, [sp.left_idx, sp.right_idx]] += burst[:, None]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "long.wav")
+        write_wav(path, x)
+        prep = modify_brir.prepare(path, layout_arg="5.1-12ch",
+                                   config=dataclasses.replace(quick_config(), decay_t=1.8))
+        prep_std = modify_brir.prepare(path, layout_arg="5.1-12ch",
+                                       config=dataclasses.replace(quick_config(), decay_t=1.0))
+    check(len(prep_std["x_core"]) == core.N, f"STANDARD 입력 길이 {len(prep_std['x_core'])}")
+    check(len(prep["x_core"]) == 131072, f"LONG 입력 길이 {len(prep['x_core'])}")
+
+    def run(x_core):
+        return core.run_core(
+            x_core, prep["t0s"], prep["config"], log, layout=prep["loaded"].layout,
+            early_modes=prep["early"]["modes"], noise_floor_info=prep["noise_floor"], lfe_info=prep["lfe_info"])
+
+    full = run(prep["x_core"])
+    applied = {c: full.lp_tail_info[c]["applied"] for c in full.plan.active}
+    check(all(v is False for v in applied.values()), f"저역 꼬리 처리가 적용됨: {applied}")
+    cut = run(prep["x_core"][:core.N])
+
+    sos = butter(4, [60, 100], "bandpass", fs=FS, output="sos")
+    lo, hi = int(round(2.1 * FS)), int(round(2.5 * FS))
+
+    def burst_db(y, c):
+        band = sosfiltfilt(sos, full.plan.pair(y, c), axis=0)[lo:hi]
+        return 10 * np.log10(max(float(np.sum(band ** 2)), 1e-30))
+
+    for c in full.plan.active:
+        source, kept, lost = (burst_db(y, c) for y in (prep["x_core"], full.out_f64, cut.out_f64))
+        print(f"    {c}: 80 Hz 꼬리 입력 대비 {kept - source:+.2f} dB, 절단 대조군 대비 {kept - lost:+.1f} dB")
+        check(abs(kept - source) <= 1.0, f"{c}: 80 Hz 꼬리가 입력과 {kept - source:+.2f} dB 다름")
+        check(kept - lost >= 20.0, f"{c}: 80 Hz 꼬리가 절단 대조군보다 {kept - lost:.1f} dB만 큼")
+    invariants_ok(verify.verify(full))
+
+
 def test_long_60hz_mode():
     prep = prepare_core(make_brir(LAYOUT_51, seconds=1.6, rev_db=-3.0, mode60=0.02), FS, LAYOUT_51)
-    result = run_prepared(prep, verify.LEGACY_REF_CONFIG)
-    check(result.config.is_legacy_default, "이전 기본값이 아님")
-    verification = verify.verify(result)
-    etc = verification["etc_500ms_median_db"]
-    target, advisory = verification["checks"]["target"], verification["checks"]["advisory"]
-    check(target.get("etc_500ms_median_200hz") is True, f"200Hz HPF ETC 미달: {etc}")
-    check(advisory.get("etc_500ms_median_broadband") is False, f"광대역 ETC가 advisory 미달이 아님: {etc}")
-    check(not any("broadband" in f for f in verification["failures"]), "광대역 ETC가 failures에 들어감")
+    for name, cfg in (("현재 기본값", core.ShapeConfig()), ("빌드업 없음", NO_BUILDUP_CONFIG)):
+        verification = verify.verify(run_prepared(prep, cfg))
+        etc, adv = verification["etc_500ms_median_db"], verification["checks"]["advisory"]
+        check(adv.get("etc_500ms_median_200hz") is True, f"{name}: 200Hz HPF ETC 미달: {etc}")
+        check(adv.get("etc_500ms_median_broadband") is False, f"{name}: 광대역 ETC가 advisory 미달이 아님: {etc}")
+        check(not any("broadband" in f for f in verification["failures"]), f"{name}: 광대역 ETC가 failures에 들어감")
+
+
+def test_direct_preserved_tamper():
+    """직접음 분해 결과가 원본과 한 샘플이라도 다르면 direct_preserved가 실패한다."""
+    result = base_51()[1]
+    check(verify.verify(result)["checks"]["invariant"]["direct_preserved"], "훼손 전 direct_preserved 실패")
+    c = result.plan.active[0]
+    dry_raw = result.dry_raw[c].copy()
+    dry_raw[result.t0s[c], 0] += 1e-3
+    tampered = dataclasses.replace(result, dry_raw={**result.dry_raw, c: dry_raw})  # 공유하는 원본은 바꾸지 않는다
+    failures = verify.verify(tampered)["failures"]
+    check("invariant:direct_preserved" in failures, f"{c} 훼손을 잡지 못함: {failures}")
 
 
 def test_lfe_modes():
@@ -698,8 +786,7 @@ def test_room_design_and_long_ir():
                   (30.0, 40.0, 20.0, 15.0, 2.5), (19.0, 19.0, 7.6, 0.8, 1.0)):
         design = acoustics.design_room(*space, base_values={"low_rel_db": -9.0})
         cfg = core.ShapeConfig(**design["values"])
-        check(cfg.low_rel_db == -9.0 and cfg.is_extended and not cfg.is_default_profile
-              and not cfg.is_legacy_default, f"{space}: 설정 판정")
+        check(cfg.low_rel_db == -9.0 and cfg.is_extended and not cfg.is_default_profile, f"{space}: 설정 판정")
         trans = core.solve_transition(cfg.early_db, cfg.late_db, cfg)
         check(trans["residual_db"] < 1e-8, f"{space}: 전이 풀이 실패")
         room = acoustics.estimate_room(cfg, trans)
@@ -802,8 +889,7 @@ def test_near_low_calibration():
         ref = modify_brir.prepare(ref_input, config=cfg)
         result = core.run_core(
             ref["x_core"], ref["t0s"], cfg, log, layout=ref["loaded"].layout, early_modes=ref["early"]["modes"],
-            noise_floor_info=ref["noise_floor"], lfe_info=ref["lfe_info"],
-            canonical_input=ref["meta"].is_exact_canonical)
+            noise_floor_info=ref["noise_floor"], lfe_info=ref["lfe_info"])
     else:
         result = run_prepared(base_51()[0], cfg)
     cfg, y = result.config, result.out_f32.astype(np.float64)
@@ -833,13 +919,11 @@ def test_low_clamp():
 
 
 def test_profiles_and_legacy():
-    default, legacy = core.ShapeConfig(), verify.LEGACY_REF_CONFIG
-    check(default.is_default_profile and not default.is_legacy_default and not default.uses_legacy_early,
-          "새 기본값의 판정이 다름")
-    check(legacy.is_legacy_default and legacy.uses_legacy_early and not legacy.is_default_profile,
-          "이전 기본값의 판정이 다름")
-    check((legacy.window.effective_width_ms, default.window.effective_width_ms) == (30.0, 24.0), "유효 폭이 다름")
-    check(legacy.window == core.EarlyWindow(20.0, 50.0, 0.0) and core.air_e_db(legacy) is None, "기존 창이 다름")
+    default, plain = core.ShapeConfig(), NO_BUILDUP_CONFIG
+    check(default.is_default_profile and not default.is_extended, "새 기본값의 판정이 다름")
+    check(not plain.is_default_profile and not plain.is_extended, "빌드업 없는 설정의 판정이 다름")
+    check((plain.window.effective_width_ms, default.window.effective_width_ms) == (30.0, 24.0), "유효 폭이 다름")
+    check(plain.window == core.EarlyWindow(20.0, 50.0, 0.0) and core.air_e_db(plain) is None, "기존 창이 다름")
 
     five = {"early_db": -4.0, "late_db": -8.0, "low_rel_db": -9.0, "plateau_ms": 160.0, "decay_t": 0.9}
     with tempfile.TemporaryDirectory() as tmp:
@@ -847,8 +931,7 @@ def test_profiles_and_legacy():
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(five, fh)
         old = modify_brir.build_config(path)
-    check(old == core.ShapeConfig(**five) and not old.is_default_profile and not old.is_legacy_default,
-          "기존 5필드 설정의 판정이 다름")
+    check(old == core.ShapeConfig(**five) and not old.is_default_profile, "기존 5필드 설정의 판정이 다름")
     check((old.early_db, old.itdg_ms, old.early_end_ms, old.buildup_end_ms) == (-4.0, 22.0, 60.0, 50.0),
           "5필드가 새 기본값 위에 덮이지 않음")
     check(default.low_ild is False and old.low_ild is False, "low_ild 기본값이 False가 아님")
@@ -868,7 +951,7 @@ def test_profiles_and_legacy():
     check(abs((need[1] - need[0]) - 10 * np.log10(30.0 / 24.0)) < 1e-9, f"유효 폭이 반영되지 않음: {need}")
 
     kernel = direct_hrir(0, 0, FS)
-    for cfg, count in ((legacy, 505), (default, 606)):
+    for cfg, count in ((plain, 505), (default, 606)):
         info = early_fallback.synthetic_early(
             "FL", {"FL": kernel, "FR": kernel}, {}, ["FL", "FR"], {"FL": (-30, 0), "FR": (30, 0)}, 1149, 0,
             0.55, cfg.base_seed, cfg.window)[2]
@@ -958,7 +1041,7 @@ def test_freq_decay_physics():
     t = np.arange(0.0, 1.5, 0.001)
     # (설정, ((이론 곡선 하한 dB, 허용 오차 dB), ...)). decay_t가 길수록 꼬리 끝의 대역 혼합 오차가 커진다
     cases = (("현재 기본값", cfg, ((-20.0, 1.0), (-30.0, 2.5))),
-             ("이전 기본값", verify.LEGACY_REF_CONFIG, ((-30.0, 2.0),)))
+             ("빌드업 없음", NO_BUILDUP_CONFIG, ((-30.0, 2.0),)))
     for name, case, limits in cases:
         for f in (4000 * np.sqrt(2), 8000 * np.sqrt(2)):
             amp = core._decay_masks(np.array([f]))[:, 0] @ core._band_amplitudes(t, case)
@@ -1056,12 +1139,124 @@ def test_freq_decay_corners():
         check(new == set(), f"plateau {plateau_ms} / T {decay_t}: freq_decay의 새 실패 {sorted(new)}")
 
 
+def test_report_version_and_config():
+    prep, result = base_51()
+    report = verify.build_report(
+        result, verify.verify(result), input_name="in.wav", output_name="out.wav", input_sha256="a" * 64,
+        output_sha256="b" * 64, sample_rate_in=FS, norm_meta=prep["meta"])
+    check(report["version"] == __version__, f"version: {report['version']}")
+    check(report["config"] == dataclasses.asdict(result.config), f"config: {report['config']}")
+    dumped = json.dumps(report, ensure_ascii=False, allow_nan=False)
+    check(modify_brir.build_config(loaded=json.loads(dumped)["config"]) == result.config,
+          "리포트의 config로 설정을 복원할 수 없음")
+    missing = {"early_window", "air_e_db", "low_ild", "room_metrics", "checks", "failures", "advisories",
+               "recommended_gain"} - set(report)
+    check(not missing, f"기존 키 누락: {sorted(missing)}")
+
+
+def run_abx(*args, flags=()):
+    return subprocess.run([sys.executable, "-B", *flags, ABX_SCRIPT, *map(str, args)],
+                          capture_output=True, encoding="utf-8", timeout=300)
+
+
+def test_abx_script():
+    with tempfile.TemporaryDirectory() as tmp:
+        def path(name):
+            return os.path.join(tmp, name)
+
+        def make(a, b, out, *extra):
+            return run_abx("make", path(a), path(b), path(out), "--layout", "5.1-12ch", *extra)
+
+        def rejected(done, label, text=""):
+            check(done.returncode == 1 and done.stderr.startswith("오류:") and text in done.stderr,
+                  f"{label}: 종료 코드 {done.returncode}, {done.stderr}")
+
+        x_a = make_brir(LAYOUT_51, seconds=0.8, rev_db=-3.0)
+        x_b = make_brir(LAYOUT_51, seconds=1.2, rev_db=-9.0)
+        shift = core.ms(10)
+        x_b = np.vstack([np.zeros((shift, x_b.shape[1])), x_b])
+        write_wav(path("a.wav"), x_a)
+        write_wav(path("b.wav"), x_b)
+        silent = x_a.copy()
+        silent[:, 2:4] = 0.0
+        write_wav(path("silent.wav"), silent)
+
+        def draw(seed):
+            rng = np.random.default_rng(seed)
+            return [int(rng.integers(0, 2)) for _ in range(6)]
+
+        first = 20261
+        second = next(s for s in itertools.count(first + 1) if draw(s) != draw(first))  # 정답열이 다른 시드
+        audios, keys, cues = [], [], []
+        for i, seed in enumerate((first, second)):
+            out = path(f"abx-{i}.wav")
+            done = make("a.wav", "b.wav", os.path.basename(out), "--trials", 6, "--seed", seed)
+            check(done.returncode == 0, f"생성 실패: {done.stderr}")
+            check(str(seed) not in done.stdout and "정답" not in done.stdout, f"콘솔에 정답 정보: {done.stdout}")
+            info = sf.info(out)
+            check((info.subtype, info.channels, info.samplerate) == ("PCM_24", 2, FS), f"WAV 형식: {info}")
+            audios.append(sf.read(out, dtype="float64")[0])
+            with open(f"{out}.cue.txt", encoding="utf-8") as fh:
+                cues.append(fh.read())
+            with open(f"{out}.key.json", encoding="utf-8") as fh:
+                keys.append(json.load(fh))
+        answers = [[t["answer"] for t in key["trials"]] for key in keys]
+        check(cues[0] == cues[1], "시드에 따라 안내 파일이 다름")
+        check(len(audios[0]) == len(audios[1]), "시드에 따라 WAV 길이가 다름")
+        check(answers[0] != answers[1] and all(len(v) == 6 for v in answers), f"정답열: {answers}")
+        for audio, key in zip(audios, keys):
+            check((key["t0_shift_a"], key["t0_shift_b"], key["aligned_brir_len"]) == (shift, 0, len(x_b)),
+                  f"정렬이 다름: {key['t0_shift_a']}, {key['t0_shift_b']}, {key['aligned_brir_len']}")
+            peak_db = 20 * np.log10(np.max(np.abs(audio)))
+            check(abs(peak_db + 3.0) <= 0.1, f"피크 {peak_db:.3f} dBFS")
+            for t in key["trials"]:
+                seg = {k: audio[t[f"{k.lower()}_start"]:t[f"{k.lower()}_start"] + t["clip_len"]] for k in "ABX"}
+                check(all(len(v) == t["clip_len"] for v in seg.values()), f"구간이 파일을 벗어남: {t}")
+                other = "B" if t["answer"] == "A" else "A"
+                same = np.max(np.abs(seg["X"] - seg[t["answer"]]))
+                diff = np.max(np.abs(seg["X"] - seg[other]))
+                check(same <= 1e-6 and diff > 1e-4, f"X가 정답 구간과 다름: {t}, {same}, {diff}")
+                level = 10 * np.log10(verify._k_energy(seg["A"]) / verify._k_energy(seg["B"]))
+                check(abs(level) < 0.05, f"A/B 음량 차 {level:.4f} dB")
+
+        key_path = path("abx-0.wav.key.json")
+        flip = {"A": "B", "B": "A"}
+        half = answers[0][:3] + [flip[v] for v in answers[0][3:]]
+        p_half = sum(math.comb(6, i) for i in range(3, 7)) / 2 ** 6
+        # -S는 site-packages를 빼므로 numpy 등이 없는 환경에서도 채점되는지 함께 본다
+        for responses in ([",".join(half)], [v.lower() for v in half]):
+            done = run_abx("score", key_path, *responses, flags=("-S",))
+            check(done.returncode == 0 and "3/6" in done.stdout and f"{p_half:.4f}" in done.stdout
+                  and "구별했다는 증거 부족" in done.stdout, f"채점 {responses}: {done.stdout}{done.stderr}")
+        done = run_abx("score", key_path, *answers[0], flags=("-S",))
+        check(done.returncode == 0 and "6/6" in done.stdout and "0.0156" in done.stdout
+              and "유의(p < 0.05)" in done.stdout, f"전부 정답: {done.stdout}{done.stderr}")
+        rejected(run_abx("score", key_path, "A,B"), "응답 수 불일치")
+        rejected(run_abx("score", key_path, "A,B,A,B,A,C"), "잘못된 응답")
+
+        before = sorted(os.listdir(tmp))
+        rejected(make("silent.wav", "b.wav", "x.wav"), "무음 스피커", "FL, FC, SL, SR")
+        rejected(make("a.wav", "b.wav", "x.wav", "--pair", "WL"), "없는 스피커", "FL, FR, FC, SL, SR")
+        rejected(make("a.wav", "b.wav", "x.wav", "--pair", "FL,fl"), "중복 스피커")
+        rejected(make("a.wav", "b.wav", "x.wav", "--trials", 4), "trials 부족")
+        check(sorted(os.listdir(tmp)) == before, "거부한 실행이 파일을 남김")
+        for i, suffix in enumerate(("", ".cue.txt", ".key.json")):
+            taken = f"taken{i}.wav{suffix}"
+            with open(path(taken), "x", encoding="utf-8") as fh:
+                fh.write("keep")
+            rejected(make("a.wav", "b.wav", f"taken{i}.wav"), f"기존 파일 {taken}")
+            with open(path(taken), encoding="utf-8") as fh:
+                check(fh.read() == "keep", f"{taken}을 덮어씀")
+            check([f for f in os.listdir(tmp) if f.startswith(f"taken{i}")] == [taken], f"{taken}: 다른 파일이 생김")
+
+
 TESTS = [test_ref_early_classify, test_ref_profiles, test_short_t0, test_resample_roundtrip, test_layouts,
-         test_synthetic_fallback, test_truncated_300ms, test_long_60hz_mode, test_lfe_modes,
-         test_workers_determinism, test_param_extremes_and_guards, test_window_corners, test_profiles_and_legacy,
+         test_synthetic_fallback, test_truncated_300ms, test_noise_floor_decay_and_flat,
+         test_long_input_tail_preserved, test_long_60hz_mode, test_lfe_modes,
+         test_direct_preserved_tamper, test_workers_determinism, test_param_extremes_and_guards, test_window_corners, test_profiles_and_legacy,
          test_large_hall_workers, test_impulcifer_outputs, test_acoustics_and_rigid_sphere,
          test_freq_decay_physics, test_low_ild_edges, test_freq_decay_corners, test_room_design_and_long_ir,
-         test_near_low_calibration, test_low_clamp]
+         test_near_low_calibration, test_low_clamp, test_report_version_and_config, test_abx_script]
 
 
 def main():

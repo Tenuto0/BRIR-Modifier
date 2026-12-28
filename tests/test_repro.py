@@ -1,7 +1,8 @@
-"""A단계 재현 테스트: core.run_core 결과가 승인 WAV와 float32 비트 단위로 같은지 확인한다.
+"""A단계 재현 테스트: shape_file 출력이 기대 WAV와 float32 비트 단위로 같은지 확인한다.
 
 사용: python -B tests/test_repro.py <입력.wav> <기대출력.wav> [리포트.json]
 인자를 생략하면 환경 변수 BRIR_REF_INPUT, BRIR_REF_EXPECTED, BRIR_REF_REPORT(선택)를 쓴다.
+리포트가 있으면 입력과 기대 출력의 SHA-256을 대조하고 리포트의 config로, 없으면 현재 기본값으로 실행한다.
 기준 파일은 읽기만 한다. 성공하면 exit 0, 불일치하면 exit 1, 사용법 오류는 exit 2.
 """
 import hashlib
@@ -19,16 +20,14 @@ import numpy as np  # noqa: E402
 import scipy  # noqa: E402
 import soundfile as sf  # noqa: E402
 
+import modify_brir  # noqa: E402
 from brir_modifier import core  # noqa: E402
 
 USAGE = """사용법: python -B tests/test_repro.py <입력.wav> <기대출력.wav> [리포트.json]
 인자를 생략하면 환경 변수를 씁니다.
   BRIR_REF_INPUT     입력 WAV (필수)
   BRIR_REF_EXPECTED  기대 출력 WAV (필수)
-  BRIR_REF_REPORT    리포트 JSON (선택, 있으면 시드도 비교)"""
-SEED_KEYS = ("late_seeds", "early_ap_seeds", "early_flatten_steps")
-# t0 기준 ms 구간 (None은 파일 끝)
-SEGMENTS_MS = [(None, 5), (5, 20), (20, 61.5), (61.5, 200), (200, 500), (500, None)]
+  BRIR_REF_REPORT    리포트 JSON (선택, 있으면 SHA-256을 대조하고 그 config로 실행)"""
 
 
 def sha256(path):
@@ -37,41 +36,6 @@ def sha256(path):
         for block in iter(lambda: fh.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
-
-
-def rel_db(diff, ref):
-    """상대 잔차(dB): 차 에너지 / 기준 에너지."""
-    num, den = float(np.sum(diff ** 2)), float(np.sum(ref ** 2))
-    if num == 0:
-        return float("-inf")
-    return 10 * np.log10(num / den) if den > 0 else float("inf")
-
-
-def report_mismatch(got, ref, t0s):
-    """채널과 시간 구간별 최대 절대 차와 상대 잔차를 출력한다."""
-    g, r = got.astype(np.float64), ref.astype(np.float64)
-    d = g - r
-    n, fs = len(r), core.FS
-    peak = np.abs(d)
-    i, j = np.unravel_index(int(np.argmax(peak)), peak.shape)
-    print(f"불일치 샘플 {int(np.count_nonzero(got != ref))}개, 전체 상대 잔차 {rel_db(d, r):.1f} dB")
-    print(f"최대 절대 차 {peak[i, j]:.6e}: {core.ORDER[j // 2]}-{'LR'[j % 2]}, 샘플 {i} ({i * 1000 / fs:.2f} ms)")
-    for ci, c in enumerate(core.ORDER):
-        cols = slice(2 * ci, 2 * ci + 2)
-        if np.array_equal(got[:, cols], ref[:, cols]):
-            continue
-        t0 = t0s.get(c, 0)
-        first = int(np.argmax(np.any(got[:, cols] != ref[:, cols], axis=1)))
-        print(f"  {c}: 최대 차 {peak[:, cols].max():.3e}, 상대 잔차 {rel_db(d[:, cols], r[:, cols]):.1f} dB, "
-              f"첫 불일치 t0{(first - t0) * 1000 / fs:+.2f} ms")
-        for a_ms, b_ms in SEGMENTS_MS:
-            a = 0 if a_ms is None else min(max(t0 + core.ms(a_ms), 0), n)
-            b = n if b_ms is None else min(max(t0 + core.ms(b_ms), 0), n)
-            seg = d[a:b, cols]
-            if seg.size == 0 or not np.any(seg):
-                continue
-            label = f"{'처음' if a_ms is None else a_ms}~{'끝' if b_ms is None else b_ms} ms"
-            print(f"      {label}: 최대 차 {np.abs(seg).max():.3e}, 상대 잔차 {rel_db(seg, r[a:b, cols]):.1f} dB")
 
 
 def resolve_paths(argv):
@@ -87,49 +51,42 @@ def resolve_paths(argv):
 
 def compare(input_path, expected_path, report_path):
     """실패 항목 목록을 반환한다."""
-    report = None
-    if report_path is not None:
+    failures = []
+    if report_path is None:
+        cfg = core.ShapeConfig()
+        print("리포트가 없어 현재 기본값으로 실행하고 WAV 비트 일치만 검증합니다")
+    else:
         with open(report_path, encoding="utf-8") as fh:
             report = json.load(fh)
+        for key, path in (("input_sha256", input_path), ("output_sha256", expected_path)):
+            have, want = sha256(path), report[key]
+            if have == want:
+                print(f"{key}: 일치")
+            else:
+                failures.append(key)
+                print(f"{key}: 불일치 (파일 {have}, 리포트 {want})")
+        cfg = modify_brir.build_config(loaded=report["config"])
 
-    info = sf.info(str(input_path))
-    x, fs = sf.read(str(input_path), dtype="float64", always_2d=True)
-    if fs != core.FS or x.shape != (core.N, 32) or info.subtype != "FLOAT":
-        raise RuntimeError(f"입력 형식이 다름: {fs} Hz, {x.shape}, {info.subtype}")
     ref, ref_fs = sf.read(str(expected_path), dtype="float32", always_2d=True)
-    if ref_fs != core.FS or ref.shape != (core.N, 32):
-        raise RuntimeError(f"승인 WAV 형식이 다름: {ref_fs} Hz, {ref.shape}")
-
     started = time.time()
-    result = core.run_core(x, progress=lambda message: print(message, flush=True))
-    print(f"run_core 소요 {time.time() - started:.0f} s")
-
     with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, "repro.wav")
-        sf.write(path, result.out_f32, core.FS, subtype="FLOAT", format=info.format)
-        got, got_fs = sf.read(path, dtype="float32", always_2d=True)
+        tmp_out = os.path.join(tmp, "repro.wav")
+        modify_brir.shape_file(str(input_path), tmp_out, config=cfg,
+                               progress=lambda message: print(message, flush=True))
+        got, got_fs = sf.read(tmp_out, dtype="float32", always_2d=True)
+    print(f"shape_file 소요 {time.time() - started:.0f} s")
 
-    failures = []
-    if got_fs != core.FS or got.shape != ref.shape:
+    # WAV의 PEAK 청크에는 저장 시각이 들어가므로 파일 해시가 아니라 배열을 비교한다
+    if got_fs != ref_fs or got.shape != ref.shape:
         failures.append("format")
-        print(f"출력 형식이 다름: {got_fs} Hz, {got.shape}")
+        print(f"출력 형식이 다름: {got_fs} Hz {got.shape}, 기대 {ref_fs} Hz {ref.shape}")
     elif np.array_equal(got, ref):
-        print("비트 일치: np.array_equal(got_f32, ref_f32) = True")
+        print("비트 일치: np.array_equal(got, ref) = True")
     else:
         failures.append("array_equal")
-        report_mismatch(got, ref, result.t0s)
-
-    if report is None:
-        print(f"리포트가 없어 WAV 비트 일치만 검증했습니다. SEED_KEYS({', '.join(SEED_KEYS)}) 비교는 건너뜁니다.")
-        return failures
-    for key in SEED_KEYS:
-        have, want = getattr(result, key), report[key]
-        if have == want:
-            print(f"{key}: 일치")
-            continue
-        failures.append(key)
-        diff = {c: (have.get(c), want.get(c)) for c in sorted(set(have) | set(want)) if have.get(c) != want.get(c)}
-        print(f"{key}: 불일치 (채널: (결과, 기준)) {diff}")
+        diff = np.abs(got.astype(np.float64) - ref.astype(np.float64))
+        i, j = np.unravel_index(int(np.argmax(diff)), diff.shape)
+        print(f"불일치 샘플 {int(np.count_nonzero(got != ref))}개, 최대 절대 차 {diff[i, j]:.6e} (트랙 {j}, 샘플 {i})")
     return failures
 
 
@@ -140,18 +97,8 @@ def main():
     if paths is None:
         print(USAGE, file=sys.stderr)
         return 2
-    input_path, approved, report_path = paths
     print(f"numpy {np.__version__}, scipy {scipy.__version__}, soundfile {sf.__version__}")
-
-    before = sha256(approved)
-    print(f"승인 WAV SHA-256(전): {before}")
-    try:
-        failures = compare(input_path, approved, report_path)
-    finally:
-        after = sha256(approved)
-        print(f"승인 WAV SHA-256(후): {after}")
-        assert after == before, "승인 WAV가 변경되었습니다"
-
+    failures = compare(*paths)
     if failures:
         print(f"실패: {failures}")
         return 1

@@ -365,7 +365,7 @@ python3 -m venv .venv
 저장소 루트에서 실행합니다. 루트 `.venv`를 쓴다면 `python` 대신 `.\.venv\Scripts\python`(macOS / Linux: `.venv/bin/python`)을 쓰세요.
 
 ```bash
-# 범용 테스트 22개 (일부는 기준 파일 필요)
+# 범용 테스트 27개 (일부는 기준 파일 필요)
 python -B tests/test_universal.py
 
 # 기준 결과 재현 (외부 기준 파일 필요)
@@ -376,7 +376,7 @@ python -B tests/test_gui.py
 ```
 
 - 기준 파일 테스트는 환경 변수 `BRIR_REF_INPUT`이 없으면 건너뜁니다.
-- `test_repro.py`는 기준 WAV와 `float32` 비트 단위 일치(`np.array_equal = True`)를 확인합니다. 인자 대신 `BRIR_REF_INPUT`, `BRIR_REF_EXPECTED`(선택: `BRIR_REF_REPORT`)를 써도 됩니다.
+- `test_repro.py`는 기준 WAV와 `float32` 비트 단위 일치(`np.array_equal = True`)를 확인합니다. 리포트를 주면 입력·기대 출력의 SHA-256을 대조하고 그 `config`로, 없으면 현재 기본값으로 실행합니다. 인자 대신 `BRIR_REF_INPUT`, `BRIR_REF_EXPECTED`(선택: `BRIR_REF_REPORT`)를 써도 됩니다.
 - 기준 BRIR 파일은 배포하지 않습니다.
 
 ### 처리 구조
@@ -394,7 +394,7 @@ Windows, 16스레드 AMD CPU 기준입니다. 변환 시간은 새 프로세스�
 | 기준 9.1.4 변환 (13ch, 현재 기본값, `quality`, `workers=8` 자동) | 중앙값 2.86초 (5회, `2.84~2.87초`) |
 | 기준 9.1.4 변환 (13ch, `LONG` IR 2.68 s 콘서트홀, 인프로세스 `workers=8`) | 약 2.6~2.9초 |
 | 기준 9.1.4 변환 (13ch, 이전 기본값, `quality`, `workers=1`) | 약 4.4초 (3회) |
-| `test_universal.py` 22개 (기준 포함) | 약 40초 |
+| `test_universal.py` 27개 (기준 포함) | 약 68초 |
 | `test_gui.py` 12개 | 약 18초 |
 
 ### 검증 범위
@@ -402,7 +402,7 @@ Windows, 16스레드 AMD CPU 기준입니다. 변환 시간은 새 프로세스�
 | 항목 | 상태 |
 | --- | --- |
 | 이전 기본값(`early_db=-5`, `plateau_ms=200`, `decay_t=0.72` 등) + 기준 9.1.4 BRIR (표준 32ch, 13채널, 48 kHz) | 이전 버전은 기준 WAV와 비트 일치. 저역 꼬리 감쇠 수정과 고속화 재설계(원형 STFT 2-window 투영, 시드 탐색, 해석적 EQ) 후 **비트 일치 미보장, 청감 재승인 필요** |
-| 현재 기본값(`low_ild=false`) | 자동 검증만 통과. **실청 미확인** |
+| 현재 기본값(`low_ild=false`) | 기준 9.1.4 입력에서 비교한 스피커 쌍에 한해 실청 확인됨 |
 | 현재 기본값에 저역 ILD 보정을 켠 설정(`low_ild=true`) | 기준 9.1.4 입력에서 실청 확인됨(2026-12-26) |
 | 그 외 커스텀 설정·다른 실측 BRIR·`synthetic` 폴백 | 실청 미확인 |
 | 확장 공간 매트릭스 (소형 방~대형 콘서트홀 `LONG` IR 10종) | 기준 9.1.4 입력에서 자동 검증 10/10 통과(`failures=[]`). **실청 미확인** |

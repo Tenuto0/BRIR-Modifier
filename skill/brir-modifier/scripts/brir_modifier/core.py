@@ -174,20 +174,6 @@ class ShapeConfig:
         return EarlyWindow(self.itdg_ms, self.early_end_ms, self.buildup_end_ms)
 
     @property
-    def uses_legacy_early(self) -> bool:
-        """초기반사 창과 공기 흡수가 기존 처리와 같은지."""
-        return (self.itdg_ms == 20.0 and self.early_end_ms == 50.0 and self.buildup_end_ms == 0.0
-                and self.air_max_db == 0.0)
-
-    @property
-    def is_legacy_default(self) -> bool:
-        """이전 기본값인지. 기존 정점 한계와 검증 하한을 쓴다."""
-        # air_start_hz는 air_max_db가 0이면 쓰이지 않고, freq_decay, low_ild는 판정에 넣지 않는다
-        return (self.early_db == -5.0 and self.late_db == -6.0 and self.low_rel_db == -12.0
-                and self.plateau_ms == 200.0 and self.decay_t == 0.72 and self.uses_legacy_early
-                and self.early_peak_rel_db == -8.5 and all(getattr(self, k) == 0.0 for k in ROOM_KEYS))
-
-    @property
     def is_default_profile(self) -> bool:
         """음향 설정이 현재 기본값과 같은지."""
         default = ShapeConfig()
@@ -260,13 +246,10 @@ class CoreResult:
 # ---------------------------------------------------------------- 상수
 FADE_A, FADE_B = 91200, 96000
 ORDER = list(layouts.STANDARD_ORDER)
-ACTIVE_914 = ("FL", "FR", "FC", "BL", "BR", "SL", "SR", "WL", "WR", "TFL", "TFR", "TBL", "TBR")  # 기준 입력
 
 # 초기 반사
 GATE_FADE_MS = 1.5
 EARLY_FLATTENS = [0.30, 0.55, 0.75, 0.90, 1.00]
-PHANTOM_E20_50_RANGE, PHANTOM_E20_50_MID = (-2.8, -2.4), -2.6
-PEAK_20_50 = -13.5
 EARLY_AP_EXPAND_MAX = 48  # 올패스 시드 지연 확장의 상한
 
 
@@ -604,13 +587,8 @@ def tukey_win(n, alpha=0.25):
     return tukey(n, alpha)
 
 
-def fixed_band_db(x, centers_hz=LO_CENTERS, half_bw=7.5, nfft=1 << 16):
-    """(n, ch) 신호의 고정 폭 대역 평균 전력(dB). 반환 (대역, ch)."""
-    return _fixed_band_power(np.abs(sfft.rfft(x, nfft, axis=0)) ** 2, centers_hz, half_bw, nfft)
-
-
 def _fixed_band_power(P, centers_hz, half_bw, nfft):
-    """fixed_band_db의 본체. P = |rfft(x, nfft, axis=0)|^2."""
+    """고정 폭 대역 평균 전력(dB). P = |rfft(x, nfft, axis=0)|^2. 반환 (대역, ch)."""
     df = FS / nfft
     lo = np.ceil((centers_hz - half_bw) / df).astype(int)
     hi = np.maximum(np.ceil((centers_hz + half_bw) / df).astype(int), lo + 1)
@@ -739,7 +717,6 @@ def metrics(y, t0, win, mid=None, fade_b=FADE_B):
         "direct_over_e_early_db": db(d / seg(t0 + ms(5), t0 + ms(win.b))),
         "e_late_160_db": db(seg(t0 + ms(win.b), t0 + ms(160)) / d),
         "drr_db": db(d / seg(t0 + ms(5), n)),
-        "direct_over_5_50_db": db(d / seg(t0 + ms(5), t0 + ms(50))),
         "c50_db": db(seg(0, t0 + ms(50)) / seg(t0 + ms(50), n)),
         "c80_db": db(seg(0, t0 + ms(80)) / seg(t0 + ms(80), n)),
         "c80_4k_db": db(energy(k, 0, t0 + ms(80)) / energy(k, t0 + ms(80), n)),
@@ -1590,9 +1567,9 @@ def early_autocorr_batch(controls):
     return _autocorr_columns(_stacked(controls)).reshape(len(controls), 2).max(axis=1)
 
 
-def early_autocorr_max(sig, t0, already_sliced=False, win=None):
+def early_autocorr_max(sig, t0, win=None):
     """500Hz~4kHz, 지연 3~25ms 정규화 자기상관의 최대 절댓값(양귀 중 큰 값)."""
-    return float(np.max(_autocorr_columns(sig if already_sliced else sig[t0:t0 + ms(control_ms(win))])))
+    return float(np.max(_autocorr_columns(sig[t0:t0 + ms(control_ms(win))])))
 
 
 def _xcorr_columns(a, x, win):
@@ -1617,13 +1594,13 @@ def early_xcorr_batch(dry_f_full, controls, t0, win):
     return _xcorr_columns(a, _stacked(controls), win).reshape(len(controls), 2).max(axis=1)
 
 
-def early_xcorr_max(dry_f_full, sig, t0, win, already_sliced=False):
+def early_xcorr_max(dry_f_full, sig, t0, win):
     """150~700Hz의 dry t0+5~15ms와 초기반사의 지연 xcorr_lo~xcorr_hi(기본 12~18ms) 정규화 상호상관 최댓값.
 
     dry_f_full은 직접음 시작부터 거른 배열이어야 한다(시작 경계 오차 방지).
     """
     a = dry_f_full[t0 + ms(5):t0 + ms(15)]
-    return float(np.max(_xcorr_columns(a, sig if already_sliced else sig[t0:t0 + ms(control_ms(win))], win)))
+    return float(np.max(_xcorr_columns(a, sig[t0:t0 + ms(control_ms(win))], win)))
 
 
 # ---------------------------------------------------------------- 전이 이론(기본 창에서 40~58ms)
@@ -1698,7 +1675,7 @@ def _solve_transition(early_db, tail_db, cfg):
         "residual_db": float(np.abs(err).max()),
         "pre50": float(total[:ms(50)].sum() / FS), "post50": float(total[ms(50):].sum() / FS),
         "post80": float(total[ms(80):].sum() / FS),
-        "e50_160_expected_db": part(ms(win.b), ms(160)), "e160_expected_db": part(ms(160)),
+        "e50_160_expected_db": part(ms(win.b), ms(160)),
         "e80_250_expected_db": part(ms(80), ms(250)),
         "e500_plus_expected_db": part(ms(500)),
         "early_20_50_ref": float(np.sum(amp[ms(win.a):ms(win.b)] ** 2)),
@@ -2023,7 +2000,7 @@ def late_early_head(early, key, end):
     return bp(padded, key)
 
 
-def calibrate(dry, early, late, t0, tg, D, Dlo, dref, trans, win, peak=PEAK_20_50, abort_lim_db=None, cache=None,
+def calibrate(dry, early, late, t0, tg, D, Dlo, dref, trans, win, peak, abort_lim_db=None, cache=None,
               allow_low_clamp=False):
     """합산 출력 기준으로 초기(a~b ms), b ms+, 저역 이득을 맞춘다(기본 a=20, b=50).
 
@@ -2217,7 +2194,7 @@ def _late_fir(eq_bytes):
 class Synth:
     """채널별 직접음, HRTF 기저, 초기, 후기 원신호."""
 
-    def __init__(self, x, t0s, cfg, plan, early_modes, reference_lock=False, progress=None, pool=None):
+    def __init__(self, x, t0s, cfg, plan, early_modes, progress=None, pool=None):
         self.x, self.t0s = x, t0s
         self.cfg, self.plan, self.early_modes = cfg, plan, early_modes
         self.log = progress if progress is not None else (lambda message: None)
@@ -2268,7 +2245,6 @@ class Synth:
         self.scores = {c: {} for c in active}
         self.seeds, self.seed_info = {}, {}
         # low_repr는 select_seeds()가 seed 0의 투영을 만든 뒤 확정한다
-        self._reference_lock = reference_lock
         self.low_repr, self.low_repr_mode, self.low_repr_estimate = LOW_REPR, "default", None
 
     # ---- 직접음
@@ -2530,12 +2506,8 @@ class Synth:
             self.scores[c][seed] = score
             self.log(f"  {c} 시드 {seed}: 위반 {score['violation']:.3f}, 페널티 {score['penalty']:.3f}")
 
-    def choose_low_repr(self, reference_lock):
+    def choose_low_repr(self):
         """시드 평가용 g_lo / g_l. 입력 추정 중앙값이 [1.2, 2.7] 밖일 때만 추정값을 쓴다."""
-        if reference_lock:  # 기준 입력(정규화 불필요, 9.1.4, 이전 기본값)은 검증된 기본값을 고정한다
-            self.low_repr, self.low_repr_mode, self.low_repr_estimate = LOW_REPR, "reference_fixed", None
-            return
-
         def ratio(c):
             t0 = self.t0s[c]
             _, low = self.shelf_hp(c, self.stats[c, 0])
@@ -2586,9 +2558,9 @@ class Synth:
         singles = [c for c in active if c not in front]
         tried = {c: list(range(min(2, pool) if c in front else 1)) for c in active}
         # 투영은 low_repr와 무관하므로 처음 평가할 시드를 한 배치로 병렬 투영한다
-        if not self._reference_lock:  # low_repr 추정은 모든 채널의 시드 0 투영이 먼저 필요하다
-            self.project_many([(c, seed) for c in active for seed in tried[c]])
-        self.choose_low_repr(self._reference_lock)
+        # low_repr 추정은 모든 채널의 시드 0 투영이 먼저 필요하다
+        self.project_many([(c, seed) for c in active for seed in tried[c]])
+        self.choose_low_repr()
         self.evaluate_many([(c, seed) for c in active for seed in tried[c]])
         extra = MAX_EXTRA_PROJECTIONS
 
@@ -2702,7 +2674,7 @@ class Synth:
 
 
 # ---------------------------------------------------------------- 렌더링
-def rank(info, peak=PEAK_20_50):
+def rank(info, peak):
     return (max(info["peak_20_50_db"] - peak, 0) + abs(info["err_20_50_db"])
             + 0.2 * max(info["limiter_reduction_db"] - 1.5, 0))
 
@@ -2712,7 +2684,7 @@ def e1_unbalanced(e1):
     return e1["ild_max_change_db"] > E1_ILD_MAX_DB or e1["early_ic_change"] > E1_IC_MAX
 
 
-def step_ok(info, peak=PEAK_20_50):
+def step_ok(info, peak):
     return (info["peak_20_50_db"] <= peak and abs(info["err_20_50_db"]) <= 0.2
             and info["limiter_reduction_db"] <= 1.5)
 
@@ -2732,12 +2704,9 @@ class Renderer:
         self.stuck = set()
         self.tried = {c: set() for c in self.plan.active}
         self.cfg, self.log = syn.cfg, syn.log
-        if self.cfg.is_legacy_default:
-            self.phantom_range, self.phantom_mid, self.peak = PHANTOM_E20_50_RANGE, PHANTOM_E20_50_MID, PEAK_20_50
-        else:
-            early = self.cfg.early_db
-            self.phantom_range, self.phantom_mid = (early + 2.2, early + 2.6), early + 2.4
-            self.peak = early + self.cfg.early_peak_rel_db
+        early = self.cfg.early_db
+        self.phantom_range, self.phantom_mid = (early + 2.2, early + 2.6), early + 2.4
+        self.peak = early + self.cfg.early_peak_rel_db
         self.tg = channel_targets(self.cfg)
         self.trans = solve_transition(self.cfg.early_db, self.cfg.late_db, self.cfg)
         self.res = {}
@@ -2826,19 +2795,13 @@ class Renderer:
         lo, hi = basis.lo, basis.hi
         n = len(early)
         early_part = g_e * early
-        late_part = g_l * late.m + g_lo * late.l
-        raw = late_part.copy()
-        raw[:n] += early_part
-        delta = self._delta(cand)[0]
-        syn_full = raw.copy()
-        syn_full[lo:hi] += delta
+        syn_full = g_l * late.m + g_lo * late.l
+        syn_full[:n] += early_part
+        syn_full[lo:hi] += self._delta(cand)[0]
         lim = np.ones(n)
         lim[lo:hi] = cand["total"]
-        parts_early = np.zeros((len(late.m), 2))
-        parts_early[:n] = early_part
-        cand.update(y=basis.f + syn_full, parts=(parts_early, late_part),
-                    lim=lim[:, None], early_final=early_part * lim[:, None], unit=late.main + (g_lo / g_l) * late.low,
-                    g_l=g_l, low_ratio=g_lo / g_l)
+        cand.update(y=basis.f + syn_full, lim=lim[:, None], early_final=early_part * lim[:, None],
+                    unit=late.main + (g_lo / g_l) * late.low, g_l=g_l)
         return cand
 
     def spectra(self, cand):
@@ -2993,6 +2956,8 @@ class Renderer:
             new_l = self.eq_l
         if max(np.abs(new_e - self.eq_e).max(), np.abs(new_l - self.eq_l).max()) < EQ_STOP_DB:
             return False
+        if not np.array_equal(new_e, self.eq_e):
+            self._e1.clear()  # 이전 초기 EQ의 캐시는 다시 쓰이지 않는다(메인 스레드에서만 부른다)
         self.eq_e, self.eq_l = new_e, new_l
         return True
 
@@ -3097,7 +3062,6 @@ class Renderer:
             direct = syn.basis(c).f
             n = len(r["early_final"])
             self.res[c] = dict(r, y=direct + (r["y"] - direct) * gain,
-                               parts=(r["parts"][0] * gain, r["parts"][1] * gain),
                                early_final=r["early_final"] * gain[:n], lim=r["lim"] * gain[:n],
                                unit=r["unit"] * gain)
 
@@ -3251,7 +3215,7 @@ class Renderer:
         """
         syn, trans = self.syn, self.trans
         win = self.syn.cfg.window
-        prefer_short = not self.cfg.uses_legacy_early  # 커스텀 창은 E1 보정이 남는 조합도 미룬다
+        prefer_short = True  # E1 보정이 남는 조합은 뒤로 미룬다
         idx = {"FL": flatten_idx_fl, "FR": flatten_idx_fr}
         pool_size = self.cfg.early_ap_seed_pool
 
@@ -3462,9 +3426,8 @@ class Renderer:
         built = self.pool.map(lambda c: self._noap_final(self.materialize(c, self.res[c])), self.plan.active)
         for c, (noap_final, einfo) in zip(self.plan.active, built):
             r = self.res[c]
-            self.res[c] = {"y": r["y"], "parts": r["parts"], "early_final": r["early_final"],
-                           "noap_final": noap_final, "info": dict(r["info"], early=einfo), "unit": r["unit"],
-                           "g_l": r["g_l"], "low_ratio": r["low_ratio"]}
+            self.res[c] = {"y": r["y"], "early_final": r["early_final"], "noap_final": noap_final,
+                           "info": dict(r["info"], early=einfo), "unit": r["unit"], "g_l": r["g_l"]}
 
     def build(self):
         syn = self.syn
@@ -3543,22 +3506,24 @@ def apply_lfe(out, x, layout, lfe_info):
 
 def run_core(x_48k: np.ndarray, t0s: dict[str, int] | None = None, config: ShapeConfig | None = None,
              progress: Callable[[str], None] | None = None, *, layout=None, early_modes=None,
-             noise_floor_info=None, lfe_info=None, canonical_input: bool = True) -> CoreResult:
+             noise_floor_info=None, lfe_info=None) -> CoreResult:
     """(98646, C) 48kHz, min t0 = 1149인 코어 BRIR을 셰이핑한다.
 
-    decay_t가 1.5s를 넘으면 입력을 LONG_IR 길이로 제로패딩하며 출력도 그 길이다.
+    decay_t가 1.5s를 넘으면 (spec.n_out, C) 입력도 받는다. (98646, C) 입력은 spec.n_out까지 제로패딩하며,
+    출력 길이는 어느 쪽이든 spec.n_out이다.
 
     layout을 생략하면 standard-32ch다. t0s를 생략하면 채널별 두 귀 onset 중 이른 값을 쓴다.
     early_modes(채널 -> shift/ceil/synthetic)를 생략하면, layout과 noise_floor_info도 없을 때는
     천장=ceil, 나머지=shift이고, 그 밖에는 자동 판정한다.
-    canonical_input은 입력이 정규화(리샘플, 이동, 패딩) 없이 들어온 경우 참이다.
     """
     cfg = ShapeConfig() if config is None else config
     auto_early = layout is not None or noise_floor_info is not None
     layout = layouts.BUILTIN_LAYOUTS["standard-32ch"] if layout is None else layout
     x = np.array(x_48k, dtype=np.float64, order="C")  # 호출자 배열은 건드리지 않는다
-    if x.shape != (N, layout.n_channels):
-        raise ValueError(f"입력 shape은 ({N}, {layout.n_channels})여야 합니다: {x.shape}")
+    spec = ir_spec(cfg)
+    if x.ndim != 2 or x.shape[1] != layout.n_channels or x.shape[0] not in (N, spec.n_out):
+        allowed = " 또는 ".join(f"({n}, {layout.n_channels})" for n in sorted({N, spec.n_out}))
+        raise ValueError(f"입력 shape은 {allowed}여야 합니다: {x.shape}")
     if not np.isfinite(x).all():
         raise ValueError("입력에 NaN 또는 Inf가 있습니다")
     speakers = layout.active_speakers(x)
@@ -3572,9 +3537,8 @@ def run_core(x_48k: np.ndarray, t0s: dict[str, int] | None = None, config: Shape
     if not min(t0s.values()) >= ms(1):
         raise ValueError(f"직접음 도착(t0)은 {ms(1)}샘플 이상이어야 합니다: {min(t0s.values())}")
     lfe_info = layouts.analyze_lfe(x, layout) if lfe_info is None else lfe_info
-    spec = ir_spec(cfg)
-    if spec.n_out > N:
-        x = np.concatenate([x, np.zeros((spec.n_out - N, layout.n_channels))])
+    if len(x) < spec.n_out:
+        x = np.concatenate([x, np.zeros((spec.n_out - len(x), layout.n_channels))])
 
     modes = {c: "ceil" if plan.role[c] == "ceiling" else "shift" for c in plan.active}
     if early_modes is None and auto_early:
@@ -3588,10 +3552,8 @@ def run_core(x_48k: np.ndarray, t0s: dict[str, int] | None = None, config: Shape
                 raise ValueError(f"{c}: 알 수 없는 early mode: {mode}")
             modes[c] = mode
 
-    reference_lock = bool(canonical_input and cfg.is_legacy_default and tuple(plan.active) == ACTIVE_914
-                          and min(t0s.values()) == 1149)
     with Pool(cfg.workers) as pool:
-        syn = Synth(x, t0s, cfg, plan, modes, reference_lock, progress, pool)
+        syn = Synth(x, t0s, cfg, plan, modes, progress, pool)
         ren = Renderer(syn)
         out = apply_lfe(ren.build(), x, layout, lfe_info)
     return CoreResult(

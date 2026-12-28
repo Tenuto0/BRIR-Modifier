@@ -10,11 +10,6 @@ from scipy import fft as sfft
 from scipy.ndimage import uniform_filter1d
 from scipy.signal import butter, sosfilt, sosfilt_zi, sosfiltfilt
 
-try:  # sosfilt의 계산 커널. 호출당 인자 검사 비용을 건너뛴다(없으면 공개 API를 쓴다)
-    from scipy.signal._sosfilt import _sosfilt
-except ImportError:  # pragma: no cover
-    _sosfilt = None
-
 FS, N = 48000, 98646
 
 
@@ -78,9 +73,6 @@ def fast_sosfiltfilt(sos, x, zi=None, axis=0):
     if x.shape[axis] <= edge:  # 짧은 신호는 SciPy의 오류 처리를 그대로 쓴다
         return sosfiltfilt(sos, x, axis=axis)
     zi = sosfilt_zi(sos) if zi is None else zi
-    if (_sosfilt is not None and x.dtype == np.float64 and sos.dtype == np.float64
-            and (x.ndim == 1 or (x.ndim == 2 and axis == 0))):
-        return _filtfilt_kernel(sos, x, zi, edge)
     ext = np.concatenate((2 * _along(x, slice(0, 1), axis) - _along(x, slice(edge, 0, -1), axis),
                           x,
                           2 * _along(x, slice(-1, None), axis) - _along(x, slice(-2, -(edge + 2), -1), axis)),
@@ -92,21 +84,6 @@ def fast_sosfiltfilt(sos, x, zi=None, axis=0):
     y_0 = _along(y, slice(-1, None), axis)
     y = sosfilt(sos, _along(y, slice(None, None, -1), axis), axis=axis, zi=zi * y_0)[0]
     return _along(_along(y, slice(None, None, -1), axis), slice(edge, -edge), axis)
-
-
-def _filtfilt_kernel(sos, x, zi, edge):
-    """fast_sosfiltfilt의 float64 1차원 / (n, 열) 경로. 열마다 연속인 버퍼에서 커널을 직접 부른다."""
-    cols = x[None] if x.ndim == 1 else x.T
-    m, n = cols.shape
-    ext = np.empty((m, n + 2 * edge))
-    ext[:, :edge] = 2 * cols[:, :1] - cols[:, edge:0:-1]
-    ext[:, edge:edge + n] = cols
-    ext[:, edge + n:] = 2 * cols[:, -1:] - cols[:, -2:-(edge + 2):-1]
-    _sosfilt(sos, ext, zi[None] * ext[:, 0, None, None])
-    back = np.ascontiguousarray(ext[:, ::-1])
-    _sosfilt(sos, back, zi[None] * back[:, 0, None, None])
-    y = back[:, ::-1][:, edge:-edge]
-    return y[0] if x.ndim == 1 else y.T
 
 
 def _bandpassed(x, lo, hi, fs):

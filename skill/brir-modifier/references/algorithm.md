@@ -28,7 +28,7 @@
 
 - `t0`는 피크의 10%에 처음 닿는 샘플이며, 두 귀 중 이른 쪽을 쓴다.
 - 입력이 이미 `48 kHz / 98646 / min t0 = 1149`이면 손대지 않는다.
-- 그 밖에는 리샘플(컨볼루션 이득 보정), `t0` 이동, 자르기 또는 0 채우기를 한다. 2.055 s를 넘는 부분은 버린다.
+- 그 밖에는 리샘플(컨볼루션 이득 보정), `t0` 이동, 자르기 또는 0 채우기를 한다. 정규화한 길이가 `STANDARD` 2.055 s, `LONG` 2.73 s를 넘는 부분은 버린다.
 - `trim`(기본): 앞에 더한 구간을 제거한다. 제거분이 직접음 대비 -60 dB를 넘으면 최대 5 ms를 남긴다.
 - `full`: `min t0 = 23.94 ms`인 코어 시간축을 유지한다.
 - 출력 길이는 입력 길이와 같지 않을 수 있고, 페이드아웃 뒤는 0이다.
@@ -42,7 +42,7 @@
 | `STANDARD` | `decay_t <= 1.5` | 98646 (2.055 s) | 91200 ~ 96000 (1.9 ~ 2.0 s) | 98304 |
 | `LONG` | `decay_t > 1.5` | 131072 (2.73 s) | 123626 ~ 128426 (2.58 ~ 2.68 s) | 131072 |
 
-`LONG`은 정규화한 입력 뒤를 0으로 채워 처리하며 출력도 그 길이다.
+`LONG`은 정규화한 입력을 131072 샘플까지 보존하고 부족하면 뒤를 0으로 채운다. 코어 출력도 그 길이다. `48 kHz / 98646 / min t0 = 1149` 입력은 `run_core`가 채운다.
 
 ## 직접음
 
@@ -197,7 +197,7 @@ E(t0+b~)       = D * 10^(late_db/10)
 | `buildup_end_ms` | 50.0 | 빌드업 끝. 0이면 없음, 아니면 `a+10 ~ b-10` |
 | `air_start_hz` | 4000.0 | 초기반사 공기 흡수 시작 (2000 ~ 12000) |
 | `air_max_db` | -3.0 | 16 kHz에서의 최대 감쇠 (-6 ~ 0, 0이면 없음) |
-| `early_peak_rel_db` | -8.0 | `early_db` 대비 초기 정점 한계 (-12 ~ -6, 이전 기본값이 아닐 때) |
+| `early_peak_rel_db` | -8.0 | `early_db` 대비 초기 정점 한계 (-12 ~ -6) |
 | `low_ild` | false | `150~400 Hz` 직접음 저역 ILD 보정 (불리언) |
 | `room_width_m`, `room_depth_m`, `room_height_m` | 0.0 | 명시 공간 치수. 셋 다 0이면 추정 |
 
@@ -217,7 +217,7 @@ E(t0+b~)       = D * 10^(late_db/10)
 | 플래토 평가 시작 | `b+10`, 구간비는 `b+15` (70 / 75) |
 | 밀도 기준 / 15 ms 상호상관 지연 | `a+3 ~ b+5` / `a-8 ~ a-2` (25~65 / 14~20) |
 
-DRR, C50, C80 등 표준 지표의 창은 고정이다. 빌드업이 있으면 `a ~ buildup_end_ms`에서 초기 밀도가 raised-cosine으로 올라가며 `buildup` 검사가 추가된다. 공기 흡수는 초기반사 EQ에만 더하고 음색 EQ가 되돌리지 않도록 보정한다. 초기 창이나 공기 흡수가 이전 기본값(20~50 ms, 흡수 없음)과 다르면 `FL/FR` 올패스 시드 선택에서 E1 보정량이 작은 조합을 우선한다.
+DRR, C50, C80 등 표준 지표의 창은 고정이다. 빌드업이 있으면 `a ~ buildup_end_ms`에서 초기 밀도가 raised-cosine으로 올라가며 `buildup` 검사가 추가된다. 공기 흡수는 초기반사 EQ에만 더하고 음색 EQ가 되돌리지 않도록 보정한다. `FL/FR` 올패스 시드 선택에서는 창과 관계없이 E1 보정이 필요 없는 조합을 우선한다. 이전 창 설정(20~50 ms, 빌드업·공기 흡수 없음)은 이 규칙을 쓰지 않던 버전과 `FL/FR` 시드 선택이 달라질 수 있다.
 
 `base_seed`(20261220), `seed_pool`(12), `early_ap_seed_pool`(12, 조건 미달 시 `max(pool, min(4*pool, 48))`까지 지연 확장), `early_control_count`(200), `workers`(라이브러리 기본 1, CLI·GUI 미지정 시 자동 `max(1, min(8, CPU//2))`)는 `--config` JSON으로 바꿀 수 있다. 결과는 시드 기반이라 같은 환경과 설정에서 재현되며, `workers`(스레드 수)에 따라 달라지지 않는다.
 
@@ -228,11 +228,12 @@ DRR, C50, C80 등 표준 지표의 창은 고정이다. 빌드업이 있으면 `
 | 분류 | 항목 |
 | --- | --- |
 | `invariant` | `format`, `finite`, `silent_zero`, `tail_zero`, `lfe_consistency`, `unmapped_passthrough`, `direct_preserved` |
-| `target` | 직접음 보존·ILD·ITD, 초기반사 자기상관·상호상관·IC·ILD·리플, 구간 에너지, DRR/C50/C80, 플래토 구간비, 500 ms ETC(200 Hz HPF), 전이 40~65 ms, 스펙트럼, 총 ILD, 후기 IC, 팬텀, 클립 |
-| `advisory` | `etc_500ms_median_broadband`, `kurtosis_hi`, `kurtosis_250_mean`, `tot_ild_pair_clamped`, `low_ild_clamped` |
+| `target` | 직접음 보존·ILD·ITD, 초기반사 자기상관·상호상관·IC·ILD·리플, 구간 에너지, DRR/C50/C80, 플래토 구간비, 전이 40~65 ms, 스펙트럼, 총 ILD, 후기 IC, 팬텀 |
+| `advisory` | `etc_500ms_median_200hz`, `etc_500ms_median_broadband`, `kurtosis_hi`, `kurtosis_250_mean`, `tot_ild_pair_clamped`, `low_ild_clamped` |
 
 - `low_ild_target`(`target`): 보정 대상이고 상한에 걸리지 않고 수렴한 채널은 저역 ILD가 목표에서 `0.1 dB` 안이어야 한다. 상한에 걸리거나 미수렴한 채널이 있으면 `low_ild_clamped`(`advisory`)가 남는다.
-- 이전 기본값(`verify.LEGACY_REF_CONFIG`의 음향 값)이 아니면(현재 기본값 포함) DRR/C50/C80 하한과 정점 한계가 설정에 맞춰 이동하고, `etc_500ms_median_200hz`는 `advisory`가 된다.
+- `direct_preserved`: `t0+5 ms`까지 출력이 처리한 직접음과 `1e-6` 안에서 같고, 분해한 직접음(`dry_raw`)이 입력과 같아야 한다. ILD 보정이 없는 채널은 출력도 입력과 `float32` 비트 단위로 같아야 한다.
+- DRR/C50/C80 하한은 설정의 이론값에 고정 여유(`verify.THRESHOLD_MARGINS`)를 더한 값이고, 정점 한계는 `early_db + early_peak_rel_db`다. `etc_500ms_median_200hz`는 설정과 관계없이 `advisory`다.
 - 지상 채널에 `synthetic`이 있으면 `spectrum_250_8k`, `spectrum_63_200`은 `advisory`가 된다.
 - `synthetic` 채널에는 `early_ap_lti_ild`, `early_ap_lti_ic`, `early_ic_preserve`, `early_ild_preserve`를 적용하지 않는다.
 - `advisories`에는 미달한 `advisory` 항목과 입력 처리 경고 문장이 함께 들어간다.
@@ -253,7 +254,6 @@ DRR, C50, C80 등 표준 지표의 창은 고정이다. 빌드업이 있으면 `
 - **확산 예측 하한:** `0 < drr_delta_db <= 1`이면 확산 에너지가 더해질 때 예상되는 총 ILD 감소만큼 지상 쌍의 하한을 내린다.
 - **`low_clamped`:** 고정된 채널의 저역 비가 목표보다 +1 ~ +3 dB면 `low_ratio`에서 빼고 `advisory`의 `low_ratio_clamped`로 남긴다.
 - **스펙트럼:** `spectrum_250_8k`는 의도한 공기 흡수·고역 감쇠를 뺀 편차로 본다. `spectrum_63_200`은 63~100 Hz의 **절대 레벨** 변화로 판정한다(대역 평균 -0.5 ~ +2.5 dB, 각 대역 -1 ~ +3 dB). 125~200 Hz의 상대 편차는 `advisory`의 `spectrum_125_200`이다. 저역이 1.5 dB 넘게 얇아지면 `advisories`에 문장을 남긴다.
-- **클립:** 권장 게인이 음수면 그 게인을 적용한 레벨로 `burst_no_clip`을 판정하고, 그래야만 통과하면 "권장 게인을 적용하세요"를 남긴다.
 
 ## 게인
 
@@ -266,14 +266,15 @@ DRR, C50, C80 등 표준 지표의 창은 고정이다. 빌드업이 있으면 `
 - **WL/WR 총 ILD:** 기준 결과에서 쌍 평균이 원본보다 `+0.635 dB`로 ±0.6 dB를 넘는다. 직접음 ILD 순서(BL → WL → SL)를 지키는 상한 때문이며, 이 도구는 상한에 걸린 쌍을 `advisory`로 분류한다.
 - **후기 ILD 시간 변동:** 기준 결과에서 50 ms 창 ILD의 시간 표준편차가 투영 전 원시 합성의 약 70%(채널별 64~76%)였다.
 - 직접음 창에 강한 초저역(예: `60 Hz` 방 모드)이 있으면 `150~400 Hz`로 새는 에너지를 필터로 바꿀 수 없어 저역 ILD 보정이 미수렴(무보정)할 수 있다.
-- 기준 9.1.4 입력에서 현재 기본값에 저역 ILD 보정을 켠 설정(`low_ild=true`)은 실청 확인됨(2026-12-26). 현재 기본값(`low_ild=false`)은 자동 검증만 통과했으며 실청 미확인. 그 외 커스텀 설정·다른 실측 BRIR·`synthetic` 폴백도 실청 미확인.
+- 기준 9.1.4 입력에서 현재 기본값에 저역 ILD 보정을 켠 설정(`low_ild=true`)은 실청 확인됨(2026-12-26). 현재 기본값(`low_ild=false`)은 같은 입력에서 비교한 스피커 쌍에 한해 실청 확인됨. 그 외 커스텀 설정·다른 실측 BRIR·`synthetic` 폴백도 실청 미확인.
 - `synthetic` 폴백은 원본 반사를 옮기는 방식과 다르다. 반사 패턴이 측정한 방을 반영하지 않는다.
-- 2.055 s를 넘는 입력은 꼬리를 자른다. 20~120 Hz의 버린 에너지가 -30 dB를 넘으면 `advisories`에 기록한다.
-- 시드 평가용 저역 비율(`LOW_REPR = 1.7`)은 입력 추정 중앙값이 1.2~2.7을 벗어날 때만 추정값으로 바꾼다. 기준 입력에서는 1.7 고정이다.
+- `STANDARD`는 정규화한 길이가 2.055 s, `LONG`은 2.73 s를 넘는 부분을 버린다. 20~120 Hz의 버린 에너지가 -30 dB를 넘으면 `advisories`에 기록한다.
+- 시드 평가용 저역 비율(`LOW_REPR = 1.7`)은 입력 추정 중앙값이 1.2~2.7을 벗어날 때만 추정값으로 바꾼다.
 - 설정 범위 안이어도 극단값에서는 `target`이 미달할 수 있다.
 
 ## 검증 상태
 
-- 승인 기준은 이전 기본값(`verify.LEGACY_REF_CONFIG`)이다. 승인 기준(9.1.4 표준 32ch, 13채널 실측 BRIR, 48 kHz, `min t0 = 23.94 ms`, 2.055 s): 이전 버전의 `run_core` 결과는 승인 WAV와 `np.array_equal = True`였다. 저역 꼬리 감쇠의 저역 필터 이중 적용 수정과 고속화 재설계(원형 STFT 2-window 투영, 시드 탐색, 해석적 EQ)로 **비트 일치를 보장하지 않으며, 청감 재승인이 필요하다.**
-- 범용 테스트 22종 통과(형식, 유한성, 리샘플 이득, 결정론성, 폴백, 공간 설계와 `LONG` IR 등).
+- `tests/test_repro.py`는 `shape_file` 출력을 기대 WAV와 `float32` 비트 단위로 비교한다. 리포트가 있으면 SHA-256을 대조하고 그 `config`로, 없으면 현재 기본값으로 실행한다.
+- 과거 승인 기준은 이전 기본값(`early_db=-5`, `plateau_ms=200`, `decay_t=0.72` 등)이었다. 그 기준(9.1.4 표준 32ch, 13채널 실측 BRIR, 48 kHz, `min t0 = 23.94 ms`, 2.055 s): 이전 버전의 `run_core` 결과는 승인 WAV와 `np.array_equal = True`였다. 저역 꼬리 감쇠의 저역 필터 이중 적용 수정과 고속화 재설계(원형 STFT 2-window 투영, 시드 탐색, 해석적 EQ)로 **비트 일치를 보장하지 않으며, 청감 재승인이 필요하다.**
+- 범용 테스트 27종 통과(기준 9.1.4 입력 포함: 형식, 유한성, 리샘플 16 kHz 이득, 결정론성, 폴백, 잡음 바닥, 직접음 훼손 검출, 공간 설계와 `LONG` IR 입력 꼬리 보존, 리포트 버전·설정, ABX 스크립트 등).
 - **기준 외 실측 BRIR과 `synthetic` 폴백의 청감은 실청 미확인.**
