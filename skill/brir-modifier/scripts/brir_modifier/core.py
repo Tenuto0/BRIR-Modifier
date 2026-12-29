@@ -29,18 +29,21 @@ LEGACY_CONFIG_RANGES = {"early_db": (-12.0, -2.0), "late_db": (-15.0, -2.0), "lo
                  "plateau_ms": (80.0, 350.0), "decay_t": (0.35, 1.5),
                  "itdg_ms": (18.0, 25.0), "early_end_ms": (45.0, 65.0),
                  "air_start_hz": (2000.0, 12000.0), "air_max_db": (-3.0, 0.0),
-                 "early_peak_rel_db": (-12.0, -6.0), "freq_decay": (0.0, 1.0)}
+                 "early_peak_rel_db": (-12.0, -6.0), "freq_decay": (0.0, 1.0),
+                 "side_comp": (0.0, 0.0), "front_comp": (0.0, 0.0)}
 # 허용 범위 (ShapeConfig). buildup_end_ms는 조건부 범위라 __post_init__에서 검사
 CONFIG_RANGES = {"early_db": (-18.0, 6.0), "late_db": (-20.0, 6.0), "low_rel_db": (-12.0, -2.0),
                  "plateau_ms": (50.0, 350.0), "decay_t": (0.25, 2.5),
                  "itdg_ms": (10.0, 35.0), "early_end_ms": (30.0, 90.0),
                  "air_start_hz": (2000.0, 12000.0), "air_max_db": (-6.0, 0.0),
-                 "early_peak_rel_db": (-12.0, -6.0), "freq_decay": (0.0, 1.0)}
+                 "early_peak_rel_db": (-12.0, -6.0), "freq_decay": (0.0, 1.0),
+                 "side_comp": (0.0, 1.0), "front_comp": (0.0, 1.0)}
 
 
 # ShapeConfig 중 소리를 정하는 필드. 시드와 workers 같은 계산 설정은 넣지 않는다
 SHAPE_KEYS = ("early_db", "late_db", "low_rel_db", "plateau_ms", "decay_t", "itdg_ms", "early_end_ms",
-              "buildup_end_ms", "air_start_hz", "air_max_db", "early_peak_rel_db", "freq_decay", "low_ild")
+              "buildup_end_ms", "air_start_hz", "air_max_db", "early_peak_rel_db", "freq_decay", "low_ild",
+              "side_comp", "front_comp")
 # 명시 공간 치수(m). 셋 다 0이면 설정에서 추정한다
 ROOM_KEYS = ("room_width_m", "room_depth_m", "room_height_m")
 
@@ -144,6 +147,8 @@ class ShapeConfig:
     room_depth_m: float = 0.0
     room_height_m: float = 0.0
     low_ild: bool = False  # 150~400Hz 직접음 저역 ILD 보정(기본 끔)
+    side_comp: float = 0.0  # 측면/후방 채널의 가까운 귀 DRR 보정(0=끔)
+    front_comp: float = 0.0  # 전면 채널의 가까운 귀 DRR 보정(0=끔)
 
     def __post_init__(self):
         if not isinstance(self.low_ild, bool):
@@ -241,6 +246,9 @@ class CoreResult:
     fade_a: int = 91200
     fade_b: int = 96000
     drr_delta_db: float = 0.0  # 입력 DRR - 목표 DRR의 근사(dB). 양수면 잔향 증가(DRR 감소), 음수면 그 반대
+    channel_k_db: dict | None = None  # 채널별 가까운 귀 에너지 쏠림(dB, 좌우 쌍은 평균)
+    channel_delta_db: dict | None = None  # 채널별 반사 목표 상승(dB)
+    channel_scale: dict | None = None  # 채널별 출력 배율(총 음량 보존)
 
 
 # ---------------------------------------------------------------- 상수
@@ -288,6 +296,7 @@ MAX_EXTRA_PROJECTIONS = 6  # 위반 재시도, FL/FR 추가, 평균 조건 교�
 MEAN_CHECK_RATIO = 0.8  # 채널 평균 조건은 검증 허용치의 80%를 목표로 한다
 RESEARCH_SEEDS = 3  # 재탐색 1회에서 채널당 시험하는 시드 수
 LOW_REPR = 1.7      # 시드 평가용 g_lo / g_l
+COMP_MAX_DB = 3.0   # 가까운 귀 보정으로 반사를 올리는 상한
 
 # 후기 투영
 STAT_N = 98304  # 원형 정상 상태 신호의 주기(= 3 * 2^15). N보다 342샘플 짧아 주기 연장한다
@@ -1756,6 +1765,62 @@ def channel_targets(cfg):
             "e20_50_db": cfg.early_db, "tail_50_plus_db": tail_db}
 
 
+def channel_targets_for(cfg, delta_db=0.0):
+    """channel_targets의 초기/후기/저역 목표를 delta_db만큼 올린 것."""
+    if delta_db == 0.0:
+        return channel_targets(cfg)
+    early_db, tail_db = cfg.early_db + delta_db, cfg.late_db + delta_db
+    return {"E": lin(early_db), "T_tail": lin(tail_db), "low": lin(tail_db) * lin(cfg.low_rel_db),
+            "e20_50_db": early_db, "tail_50_plus_db": tail_db}
+
+
+def scale_transition(trans, delta_db=0.0):
+    """전이 이론의 반사 전력을 delta_db만큼 동차로 올린다. 시간축과 초기 포락선 모양은 그대로다."""
+    if delta_db == 0.0:
+        return trans
+    g = lin(delta_db)
+    out = dict(trans)
+    for key in ("P_early", "scale_late", "pre50", "post50", "post80", "P_target", "P_late"):
+        out[key] = trans[key] * g
+    for key in ("e50_160_expected_db", "e80_250_expected_db", "e500_plus_expected_db"):
+        out[key] = trans[key] + delta_db
+    return out
+
+
+def channel_compensation(x, t0s, cfg, plan, trans_base):
+    """가까운 귀 DRR 보정의 채널별 (k_db, delta_db, scale).
+
+    k는 원본 직접음(t0+5ms까지, 500Hz~2kHz)의 가까운 귀 에너지 쏠림이고 좌우 쌍은 평균을 쓴다.
+    scale은 반사를 delta만큼 올려도 채널의 총 에너지가 유지되는 출력 배율이다.
+    """
+    def measure(c):
+        if plan.role[c] in ("center", "ceiling"):
+            return 0.0
+        e = ear_mid_head(np.ascontiguousarray(plan.pair(x, c)), t0s[c] + ms(5))
+        i = ipsi_index(plan.az[c])
+        return max(0.0, float(10 * np.log10(max(2 * e[i] / max(e[i] + e[1 - i], 1e-30), 1e-30))))
+
+    k_db = {c: measure(c) for c in plan.active}
+    for left, right in plan.lr_pairs:
+        k_db[left] = k_db[right] = 0.5 * (k_db[left] + k_db[right])
+
+    def weight(c):
+        if plan.role[c] == "front":
+            return cfg.front_comp
+        if plan.role[c] == "side_rear":
+            return cfg.side_comp if abs(plan.az[c]) <= 110.0 else 0.5 * cfg.side_comp
+        return 0.0
+
+    off = cfg.side_comp == 0.0 and cfg.front_comp == 0.0
+    r = trans_base["pre50"] + trans_base["post50"]
+    delta_db, scale = {}, {}
+    for c in plan.active:
+        delta = 0.0 if off else float(min(weight(c) * k_db[c], COMP_MAX_DB))
+        delta_db[c] = delta
+        scale[c] = 1.0 if delta == 0.0 else 10 ** (-10 * math.log10((1.0 + r * lin(delta)) / (1.0 + r)) / 20.0)
+    return k_db, delta_db, scale
+
+
 def _band_weight(key):
     """NFFT_AN 스펙트럼의 내적으로 sosfiltfilt 에너지를 구하는 가중치(Parseval). 반환: (빈 수, 가중치)."""
     f = np.fft.rfftfreq(NFFT_AN, 1 / FS)
@@ -2709,6 +2774,17 @@ class Renderer:
         self.peak = early + self.cfg.early_peak_rel_db
         self.tg = channel_targets(self.cfg)
         self.trans = solve_transition(self.cfg.early_db, self.cfg.late_db, self.cfg)
+        # 가까운 귀 보정: 채널별 목표/전이/정점 한계. 보정이 0인 채널은 공통 값 그대로다
+        self.k_db, self.delta_db, self.scale = channel_compensation(
+            syn.x, syn.t0s, self.cfg, self.plan, self.trans)
+        active = self.plan.active
+        self.tg_ch = {c: channel_targets_for(self.cfg, self.delta_db[c]) for c in active}
+        self.trans_ch = {c: scale_transition(self.trans, self.delta_db[c]) for c in active}
+        self.peak_ch = {c: self.peak + self.delta_db[c] for c in active}
+        delta_fl = self.delta_db.get("FL", 0.0)  # FL/FR은 가중치와 k가 같다
+        if delta_fl != 0.0:
+            self.phantom_range = tuple(v + delta_fl for v in self.phantom_range)
+            self.phantom_mid += delta_fl
         self.res = {}
         self.eq_info, self.research_log = {}, {}
         self.e1_seed_fix_log = []
@@ -2737,7 +2813,7 @@ class Renderer:
         key = (c, ap_seed, flatten_idx, self.eq_e.tobytes())
         if key in self._e1:
             return self._e1[key]
-        syn, t0, trans = self.syn, self.syn.t0s[c], self.trans
+        syn, t0, trans = self.syn, self.syn.t0s[c], self.trans_ch[c]
         raw, aux = syn.early(c, ap_seed, flatten_idx)
         win = self.cfg.window
         fe = self._eq_fir()
@@ -2767,8 +2843,8 @@ class Renderer:
         e1 = self.early_e1(c, self.ap_seed[c] if ap_seed is None else ap_seed, si)
         basis = syn.basis(c)
         late = syn.late_basis(c, seed, self.eq_l)
-        gains, total, info = calibrate(basis, e1["er"], late, t0, self.tg, syn.D[c], syn.Dlo[c], syn.dref[c],
-                                       self.trans, self.cfg.window, self.peak, abort_lim_db, cache=e1,
+        gains, total, info = calibrate(basis, e1["er"], late, t0, self.tg_ch[c], syn.D[c], syn.Dlo[c], syn.dref[c],
+                                       self.trans_ch[c], self.cfg.window, self.peak_ch[c], abort_lim_db, cache=e1,
                                        allow_low_clamp=self.cfg.is_extended)
         info.update(early_step=si, late_seed=seed, e1=e1["info"])
         return {"info": info, "gains": gains, "total": total, "basis": basis, "late": late, "e1": e1}
@@ -2831,11 +2907,11 @@ class Renderer:
         for k in range(tries):
             si = (self.step[c] + k) % len(EARLY_FLATTENS)  # 올패스 시드는 고정, flatten만 바꾼다
             found.append(self.one(c, si, seed, abort_lim_db=ABORT_LIM_DB if k < tries - 1 else None))
-            if step_ok(found[-1]["info"], self.peak):
+            if step_ok(found[-1]["info"], self.peak_ch[c]):
                 break
         else:
             stuck = True  # 전 단계를 시도해도 미달이면 이후에는 최선 단계만 쓴다
-        best = min(found, key=lambda r: rank(r["info"], self.peak))
+        best = min(found, key=lambda r: rank(r["info"], self.peak_ch[c]))
         if best["info"]["aborted"] or best["info"]["truncated"]:  # 고른 후보가 중간에 멈춘 것이면 끝까지 맞춘다
             best = self.one(c, best["info"]["early_step"], seed)
         return best, stuck, seed  # 출력 신호는 필요한 곳에서 materialize()로 만든다
@@ -2874,9 +2950,10 @@ class Renderer:
         """
         ground = self.plan.ground
         acc = [np.zeros(len(EQ_C)) for _ in range(5)]
-        for values in self.pool.map(measure, ground):
+        for c, values in zip(ground, self.pool.map(measure, ground)):
+            w = self.scale[c] ** 2  # 출력에 걸 배율. 입력(1번)에는 걸지 않는다
             for i, v in enumerate(values):
-                acc[i] += v / len(ground)
+                acc[i] += (v if i == 1 or w == 1.0 else v * w) / len(ground)
         if not undo_intended:
             return acc
         air_db = air_e_db(self.cfg)
@@ -2892,12 +2969,12 @@ class Renderer:
 
     def _quick_eq_solve(self):
         """렌더하기 전에 근사 합성(EQ 0, 이론 이득, E1과 리미터 생략)으로 EQ를 수렴시킨다."""
-        syn, trans, win = self.syn, self.trans, self.cfg.window
+        syn, win = self.syn, self.cfg.window
         air_db = air_e_db(self.cfg)
         air_fir = None if air_db is None else min_phase_fir(air_db)
 
         def measure(c):
-            t0 = syn.t0s[c]
+            t0, trans = syn.t0s[c], self.trans_ch[c]
             raw = syn.early(c, self.ap_seed[c], 0)[0]
             if air_fir is not None:
                 raw = apply_fir(raw, air_fir)
@@ -2963,7 +3040,7 @@ class Renderer:
 
     def shortfall(self, y, c):
         """(미달 항목 수, 허용치 대비 초과 합)."""
-        ev = plateau_eval(y, self.syn.t0s[c], self.trans["P_target"], self.cfg.window, fast_oct=True,
+        ev = plateau_eval(y, self.syn.t0s[c], self.trans_ch[c]["P_target"], self.cfg.window, fast_oct=True,
                           oct_rho=self.syn.oct_rho)
         over = [(abs(ev["seg_dev_db"][f]) - SEG_CH_TOL[f]) / SEG_CH_TOL[f] for f in PLAT_OCT_F]
         over.append((ev["ripple_hi_max"] - 2.0) / 2.0)
@@ -2983,7 +3060,7 @@ class Renderer:
             if first[0] == 0:
                 continue
             score = first
-            best_rank = rank(self.res[c]["info"], self.peak)
+            best_rank = rank(self.res[c]["info"], self.peak_ch[c])
             evaluated = sorted(syn.scores[c], key=lambda s: syn.seed_key(c, s))
             order = evaluated + [s for s in range(self.cfg.seed_pool) if s not in syn.scores[c]]
             before = syn.seeds[c]
@@ -3003,7 +3080,7 @@ class Renderer:
                 r = self.materialize(c, self.one(c, self.step[c], seed))
                 self.tried[c].add(seed)
                 s = self.shortfall(r["y"], c)
-                if s < score and rank(r["info"], self.peak) <= best_rank + 0.05:
+                if s < score and rank(r["info"], self.peak_ch[c]) <= best_rank + 0.05:
                     syn.drop(c, syn.seeds[c])
                     score, syn.seeds[c] = s, seed
                     self.res[c] = r
@@ -3019,7 +3096,8 @@ class Renderer:
         t0 = self.syn.t0s[c]
         end = ms(self.cfg.window.transition_eval_b) + ms(5)
         m = bp(y[:t0 + end + ms(40)], "mid")[t0:t0 + end]
-        return np.mean(m ** 2, axis=1) / self.syn.D[c]
+        ref = self.syn.D[c] if self.delta_db[c] == 0.0 else self.syn.D[c] * lin(self.delta_db[c])
+        return np.mean(m ** 2, axis=1) / ref
 
     def fix_transition(self):
         """채널 평균 밀도가 전이 구간에서 설계 곡선을 벗어나면 합성 성분에 공통 이득 곡선을 건다.
@@ -3117,8 +3195,10 @@ class Renderer:
 
         final이면 최종 초기반사 점검(final_early_ok)도 통과해야 한다.
         """
+        peak = self.peak_ch[c]
+
         def ok(info):
-            return step_ok(info, self.peak)
+            return step_ok(info, peak)
 
         def passes(r):
             return not final or self.final_early_ok(c, r)
@@ -3126,7 +3206,7 @@ class Renderer:
         def key(r):
             i = r["info"]
             ild = i["e1"]["ild_max_change_db"]
-            return (int(not passes(r)), int(not ok(i)) + int(ild > E1_ILD_MAX_DB), ild, rank(i, self.peak))
+            return (int(not passes(r)), int(not ok(i)) + int(ild > E1_ILD_MAX_DB), ild, rank(i, peak))
 
         seed, si0 = self.syn.seeds[c], self.step[c]
         old_ap, old = self.ap_seed[c], self.res[c]
@@ -3144,7 +3224,7 @@ class Renderer:
                 if not ok(r["info"]):
                     cands = [r] + [self.one(c, si, seed, ap_seed=ap)
                                    for si in range(len(EARLY_FLATTENS)) if si != si0]
-                    r = min(cands, key=lambda v: (not ok(v["info"]), rank(v["info"], self.peak)))
+                    r = min(cands, key=lambda v: (not ok(v["info"]), rank(v["info"], peak)))
                 if ok(r["info"]) and not e1_unbalanced(r["info"]["e1"]) and passes(r):
                     best_r, best_ap, found = r, ap, True
                     break
@@ -3168,7 +3248,7 @@ class Renderer:
         for c in self.plan.active:
             late_bad = not passed.get(c, True)
             info = self.res[c]["info"]
-            step_bad = c not in front and not step_ok(info, self.peak)
+            step_bad = c not in front and not step_ok(info, self.peak_ch[c])
             e1_bad = c not in front and e1_unbalanced(info["e1"])
             if step_bad or e1_bad or late_bad:
                 need.append((c, "final_early" if late_bad else "both" if step_bad and e1_bad
@@ -3213,7 +3293,7 @@ class Renderer:
         early_ap_seed_pool x early_ap_seed_pool 조합을 먼저 평가하고, 범위 안에 E1 균형 조합(e1_unbalanced가
         아닌 조합)이 없으면 최대 _ap_seed_limit(pool_size)까지 pool_size씩 지연 확장한다.
         """
-        syn, trans = self.syn, self.trans
+        syn = self.syn
         win = self.syn.cfg.window
         prefer_short = True  # E1 보정이 남는 조합은 뒤로 미룬다
         idx = {"FL": flatten_idx_fl, "FR": flatten_idx_fr}
@@ -3227,8 +3307,8 @@ class Renderer:
             lo, hi = basis.lo, basis.hi
             e1 = self.early_e1(c, s, idx[c])
             n = min(wb + ms(80), len(e1["er"]))
-            e_c = np.sqrt(trans["P_early"] * syn.D[c] / FS) * e1["er"][:n]
-            total, pk = limit_gain(basis.peak, e_c[lo:hi], wa - lo, wb - lo, syn.dref[c], self.peak)
+            e_c = np.sqrt(self.trans_ch[c]["P_early"] * syn.D[c] / FS) * e1["er"][:n]
+            total, pk = limit_gain(basis.peak, e_c[lo:hi], wa - lo, wb - lo, syn.dref[c], self.peak_ch[c])
             red = 0.0
             if not np.all(total == 1.0):  # 리미터가 걸린 조합만 정점과 감쇠를 다시 잰다
                 limited = e_c.copy()
@@ -3260,7 +3340,7 @@ class Renderer:
             a, b = mids["FL"][sl], mids["FR"][sr]
             n = min(len(a), len(b))
             e = db(float(np.sum((a[:n] + b[:n]) ** 2) / 2) / d_ph)
-            key = (max(pk["FL"][sl] - self.peak, 0) + max(pk["FR"][sr] - self.peak, 0),
+            key = (max(pk["FL"][sl] - self.peak_ch["FL"], 0) + max(pk["FR"][sr] - self.peak_ch["FR"], 0),
                    max(red["FL"][sl] - 1.5, 0) + max(red["FR"][sr] - 1.5, 0),
                    max(pk["FL"][sl], pk["FR"][sr]), abs(e - self.phantom_mid), sl, sr)
             if prefer_short:
@@ -3274,7 +3354,7 @@ class Renderer:
 
         def within_limits(v):
             sl, sr = v[0][-2], v[0][-1]
-            return (pk["FL"][sl] <= self.peak and pk["FR"][sr] <= self.peak
+            return (pk["FL"][sl] <= self.peak_ch["FL"] and pk["FR"][sr] <= self.peak_ch["FR"]
                     and red["FL"][sl] <= 1.5 and red["FR"][sr] <= 1.5)
 
         combos = [combo(sl, sr) for sl in range(pool_size) for sr in range(pool_size)]
@@ -3475,8 +3555,9 @@ class Renderer:
         out = np.zeros((syn.spec.n_out, plan.layout.n_channels))
         for c in plan.active:
             s = plan.spk[c]
-            out[:, s.left_idx] = self.res[c]["y"][:, 0]
-            out[:, s.right_idx] = self.res[c]["y"][:, 1]
+            y = self.res[c]["y"] if self.scale[c] == 1.0 else self.res[c]["y"] * self.scale[c]
+            out[:, s.left_idx] = y[:, 0]
+            out[:, s.right_idx] = y[:, 1]
         return out
 
 
@@ -3575,4 +3656,5 @@ def run_core(x_48k: np.ndarray, t0s: dict[str, int] | None = None, config: Shape
         n_out=spec.n_out, fade_a=spec.fade_a, fade_b=spec.fade_b, drr_delta_db=ren.drr_delta_db,
         input_stats={"e20_100": syn._orig_20_100, "spectrum": ren._input_cache, "ear_mid": syn.input_mid},
         oct_rho=syn.oct_rho, room_metrics=acoustics.estimate_room(cfg, ren.trans),
+        channel_k_db=ren.k_db, channel_delta_db=ren.delta_db, channel_scale=ren.scale,
     )

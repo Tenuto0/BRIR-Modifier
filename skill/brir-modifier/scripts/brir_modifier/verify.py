@@ -101,21 +101,31 @@ def _residual_shift(theory, residual):
     return db((theory + residual) / max(theory, 1e-30))
 
 
-def _channel(result, y, c, th, scale_eff):
+def _channel(result, y, c, scale_eff):
     """채널 1개의 지표와 합격 여부. 반환: (기록, 판정 dict, 내부 배열)."""
     plan, cfg, x = result.plan, result.config, result.x_core
-    t0, trans, tg = result.t0s[c], result.trans, result.tg
+    t0 = result.t0s[c]
+    # 가까운 귀 보정 채널은 목표와 정점 한계를 delta만큼 올리고 직접음 기준에 출력 배율을 건다
+    k_db = (result.channel_k_db or {}).get(c, 0.0)
+    delta = (result.channel_delta_db or {}).get(c, 0.0)
+    gain = (result.channel_scale or {}).get(c, 1.0)
+    tg = core.channel_targets_for(cfg, delta)
+    trans = core.scale_transition(result.trans, delta)
+    th = thresholds(cfg, trans)
+    th["direct_over_5_50"] = -(cfg.early_db + delta) - 1.0
+    peak_limit = result.peak_limit + delta
     win = cfg.window
     r, az = result.rendered[c], plan.az[c]
     xi, yi = plan.pair(x, c), plan.pair(y, c)
     mid = core.bp(yi, "mid")  # 지표, 플래토, 밀도, 전이, 총 ILD가 함께 쓴다
     head, end = t0 + ms(5), t0 + ms(win.a)  # 직접음 보존 판정은 초기반사 시작 전까지만 읽는다
-    exp = core.to32(result.dry[c][:end] * core.FADE[:end])
+    ref = result.dry[c][:end] * core.FADE[:end]
+    exp = core.to32(ref if gain == 1.0 else ref * gain)
     diff = float(np.abs(yi[:head] - exp[:head]).max())
     # 직접음 분해는 앞부분을 원본 그대로 두고, ILD 보정이 없는 채널은 출력도 원본과 비트 단위로 같아야 한다
     corrected = bool(np.any(result.low_gains[c]) or np.any(result.mid_gains[c]))
     preserved = bool(diff <= 1e-6 and np.array_equal(result.dry_raw[c][:head], xi[:head])
-                     and (corrected or np.array_equal(yi[:head], core.to32(xi[:head]))))
+                     and (corrected or np.array_equal(yi[:head], core.to32(xi[:head] if gain == 1.0 else xi[:head] * gain))))
     added = yi[:end] - exp
     prot = db(np.sum(added[head:] ** 2) / np.sum(exp[:head] ** 2))
     m = core.metrics(yi, t0, win, mid, result.fade_b)
@@ -123,8 +133,8 @@ def _channel(result, y, c, th, scale_eff):
     if cfg.is_extended:  # 게이트 전 직접음에 남은 중역 에너지도 반사로 잡히므로 하한에 반영한다
         residual = _mid_residual(result.dry[c], t0, win)
         drr_min -= _residual_shift(trans["pre50"] + trans["post50"], residual)
-        over_min -= _residual_shift(core.lin(cfg.early_db), residual)
-    peak = core.peak_20_50(yi, t0, result.dref[c], win)
+        over_min -= _residual_shift(core.lin(cfg.early_db + delta), residual)
+    peak = core.peak_20_50(yi, t0, result.dref[c] * gain ** 2, win)
     ev = core.plateau_eval(yi, t0, trans["P_target"], win, mid, oct_rho=result.oct_rho)
     cached = result.input_stats or {}  # 입력만의 값. 출력 지표는 모두 여기서 새로 계산한다
 
@@ -190,7 +200,7 @@ def _channel(result, y, c, th, scale_eff):
         "ch_c50": m["c50_db"] >= th["c50"],
         "ch_c80": m["c80_db"] >= th["c80"],
         "c80_4k": m["c80_4k_db"] >= th["c80_4k"],
-        "peak": peak <= result.peak_limit,
+        "peak": peak <= peak_limit,
         "limiter": r["info"]["limiter_reduction_db"] <= 1.5,
         "smooth_60_400_channel": ev["smooth_60_400_db"] <= 2.5,
         "early_e1_ripple": final_ripple <= core.E1_RIPPLE_PASS,
@@ -215,7 +225,7 @@ def _channel(result, y, c, th, scale_eff):
     record = dict(m)
     if low_clamped:
         record["low_ratio_clamped"] = True
-    record.update(t0_samples=t0, early_mode=result.early_modes[c], direct_max_abs_diff=diff,
+    record.update(k_db=k_db, delta_db=delta, scale=gain, t0_samples=t0, early_mode=result.early_modes[c], direct_max_abs_diff=diff,
                   added_5_20ms_rel_direct_db=prot, peak_20_50_db=peak, early=ec, not_applicable=na,
                   gated_direct_20_100_delta_db=dry_low, output_20_100_delta_db=out_low,
                   early_e1_final_ripple_db=final_ripple, direct_mid_ild_final_db=core.side_ild(m_fin, az),
@@ -305,7 +315,7 @@ def verify(result, progress=None):
         log(f"  검증 {c}")
     with Pool(cfg.workers) as pool:
         for c, (record, _, internal) in zip(
-                active, pool.map(lambda c: _channel(result, y, c, th, scale_eff), active)):
+                active, pool.map(lambda c: _channel(result, y, c, scale_eff), active)):
             channels[c], inner[c] = record, internal
     log("  검증 게인")
     level_in, level_out = (db(np.mean([inner[c][key] for c in plan.ground])) for key in ("k_in", "k_out"))
@@ -319,10 +329,12 @@ def verify(result, progress=None):
 
     # ---- 채널 간 균일성, 플래토
     if M >= 2:
-        tgt["span_20_50"] = float(np.ptp([channels[c]["e_early_db"] for c in active])) <= 0.4
-        tgt["span_50_plus"] = float(np.ptp([channels[c]["e_late_db"] for c in active])) <= 0.4
+        tgt["span_20_50"] = float(np.ptp([channels[c]["e_early_db"] - channels[c]["delta_db"] for c in active])) <= 0.4
+        tgt["span_50_plus"] = float(np.ptp([channels[c]["e_late_db"] - channels[c]["delta_db"] for c in active])) <= 0.4
     length = result.n_out - max(t0s.values())
-    mean_dens = np.mean([inner[c]["dens"][t0s[c]:t0s[c] + length] / result.D[c] for c in active], axis=0)
+    # 채널 평균 밀도는 보정 전 기준으로 되돌려 공통 설계 곡선과 비교한다
+    ref_power = {c: result.D[c] * channels[c]["scale"] ** 2 * core.lin(channels[c]["delta_db"]) for c in active}
+    mean_dens = np.mean([inner[c]["dens"][t0s[c]:t0s[c] + length] / ref_power[c] for c in active], axis=0)
     tgt["smooth_60_400_mean"] = core.smooth_dev(mean_dens, 0, trans["P_target"], win) <= min(2.5, 1.0 * scale)
     plat = {c: inner[c]["ev"] for c in active}
     first = plat[active[0]]
@@ -350,7 +362,7 @@ def verify(result, progress=None):
     adv["etc_500ms_median_broadband"] = etc_bb <= -60.0
 
     # ---- 전이(기본 40~65ms)와 빌드업
-    e = np.mean([np.mean(inner[c]["mid"] ** 2, axis=1)[t0s[c]:t0s[c] + length] / result.D[c] for c in active], axis=0)
+    e = np.mean([np.mean(inner[c]["mid"] ** 2, axis=1)[t0s[c]:t0s[c] + length] / ref_power[c] for c in active], axis=0)
     def smooth_db(v):
         return 10 * np.log10(np.maximum(uniform_filter1d(v, ms(5), mode="constant"), 0.0) + 1e-30)
 
@@ -378,7 +390,11 @@ def verify(result, progress=None):
         # 63~100Hz는 잔향이 늘어난 만큼 중역 기준이 올라가므로 절대 레벨로 본다
         sub = low_band & (core.EQ_C <= 105)
         upper = low_band & (core.EQ_C > 105)
-        abs_dev = 10 * np.log10(So) - 10 * np.log10(Si)
+        # 절대 레벨 기준에는 의도한 채널 배율을 입력에도 건다. 상대 음색(dev)은 원본 입력 기준이다
+        Si_abs = Si
+        if any(channels.get(c, {}).get("scale", 1.0) != 1.0 for c in plan.ground):
+            Si_abs = np.mean([inner[c]["spec_in"] * channels[c]["scale"] ** 2 for c in plan.ground], 0)
+        abs_dev = 10 * np.log10(So) - 10 * np.log10(Si_abs)
         group["spectrum_63_200"] = bool(-0.5 <= np.mean(abs_dev[sub]) <= 2.5
                                         and np.all((abs_dev[sub] >= -1.0) & (abs_dev[sub] <= 3.0)))
         adv["spectrum_125_200"] = bool(np.all((dev[upper] >= -0.5) & (dev[upper] <= 2.5)))
@@ -396,17 +412,20 @@ def verify(result, progress=None):
     diffuse = extended and 0.0 < result.drr_delta_db <= 1.0
     for left, right in plan.lr_pairs:
         devs, preds = [], []
+        # 보정한 쌍은 반사가 늘어 총 ILD가 줄어드는 것이 의도이므로 항상 확산 예측으로 판정한다
+        pair_diffuse = diffuse or any(channels[c]["delta_db"] > 0.0 for c in (left, right))
         for c in (left, right):
             az = plan.az[c]
             devs.append(core.side_ild(inner[c]["ear_out"], az) - core.side_ild(inner[c]["ear_in"], az))
-            if diffuse:
+            if pair_diffuse:
                 in_ear, i = inner[c]["ear_in"], core.ipsi_index(az)
-                e_diff = max((float(np.sum(inner[c]["ear_out"])) - float(np.sum(in_ear))) / 2.0, 0.0)
+                e_out = float(np.sum(inner[c]["ear_out"])) / channels[c]["scale"] ** 2
+                e_diff = max((e_out - float(np.sum(in_ear))) / 2.0, 0.0)
                 preds.append(db((in_ear[i] + e_diff) / (in_ear[1 - i] + e_diff)) - db(in_ear[i] / in_ear[1 - i]))
         mean = float(np.mean(devs))
         if plan.role[left] == "ceiling":
             ok = mean <= 0.6 and max(devs) <= 1.0
-        elif diffuse:
+        elif pair_diffuse:
             ok = (float(np.mean(preds)) - 0.6 <= mean <= 0.6
                   and all(p - 1.0 <= d <= 1.0 for d, p in zip(devs, preds)))
         else:
@@ -443,13 +462,19 @@ def verify(result, progress=None):
             return db(np.sum(v[:, 0] ** 2) / np.sum(v[:, 1] ** 2))
 
         pic = core.late_ic(inner["FL"]["comp_seg"] + inner["FR"]["comp_seg"], -ms(100))  # 잘라 둔 구간 기준 t0
-        phantom_min = th["phantom_drr"]
+        delta_fl = (result.channel_delta_db or {}).get("FL", 0.0)
+        trans_fl = core.scale_transition(trans, delta_fl)
+        th_fl = thresholds(cfg, trans_fl)
+        phantom_min, phantom_min_base = th_fl["phantom_drr"], th["phantom_drr"]
         if extended:
             residual = _mid_residual(result.dry["FL"] + result.dry["FR"], t0, win)
-            phantom_min -= _residual_shift(trans["pre50"] + trans["post50"], residual)
+            phantom_min -= _residual_shift(trans_fl["pre50"] + trans_fl["post50"], residual)
+            phantom_min_base -= _residual_shift(trans["pre50"] + trans["post50"], residual)
         tgt["phantom_drr"] = pm["drr_db"] >= phantom_min
-        tgt["phantom_c50"] = pm["c50_db"] >= th["phantom_c50"]
-        tgt["phantom_c80"] = pm["c80_db"] >= th["phantom_c80"]
+        tgt["phantom_c50"] = pm["c50_db"] >= th_fl["phantom_c50"]
+        tgt["phantom_c80"] = pm["c80_db"] >= th_fl["phantom_c80"]
+        if delta_fl > 0.0:  # 보정 전 기준보다 팬텀 잔향이 많아졌는지(참고)
+            adv["phantom_wet"] = pm["drr_db"] >= phantom_min_base
         tgt["phantom_lr"] = abs(lr(s) - lr(sx)) <= 0.3
         tgt["phantom_late_ic"] = float(np.abs(pic - tic)[core.IC_HI].max()) <= 0.15
         tgt["phantom_early_ic"] = early_ic < 0.75

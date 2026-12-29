@@ -387,6 +387,15 @@ def test_config_defaults_and_preservation():
             error = client.post("/api/preview", {"config": {"low_ild": bad}}, expect=422)
             check(error["code"] == "invalid_config", f"low_ild={bad!r}: {error}")
 
+        for key in ("side_comp", "front_comp"):
+            for good in (0.05, 1.0):
+                reply = client.post("/api/preview", {"config": {key: good}})
+                check(reply["normalized_config"][key] == good and reply["is_default_profile"] is False,
+                      f"{key}={good} 미리보기: {reply['normalized_config']}")
+            for bad in (-0.05, 1.05, "yes"):
+                error = client.post("/api/preview", {"config": {key: bad}}, expect=422)
+                check(error["code"] == "invalid_config", f"{key}={bad!r}: {error}")
+
 
 ROOM_KEYS = ("width_m", "depth_m", "height_m", "volume_m3", "distance_m", "dc_m", "r_over_dc", "dc_label", "drr_db",
              "t30_eff_s", "alpha_bar", "ceiling_itdg_ms", "decay_by_hz", "q_assumed", "aspect_ratio")
@@ -628,7 +637,8 @@ def test_layout_candidates_and_renamed_30ch():
 def test_default_shape():
     wanted = {"early_db": -4.5, "late_db": -5.5, "low_rel_db": -12.0, "plateau_ms": 100.0, "decay_t": 1.0,
               "freq_decay": 1.0, "itdg_ms": 22.0, "early_end_ms": 60.0, "buildup_end_ms": 50.0,
-              "air_start_hz": 4000.0, "air_max_db": -3.0, "early_peak_rel_db": -8.0, "low_ild": False}
+              "air_start_hz": 4000.0, "air_max_db": -3.0, "early_peak_rel_db": -8.0, "low_ild": False,
+              "side_comp": 0.0, "front_comp": 0.0}
     with running_server() as (_, client):
         boot = client.get("/api/bootstrap")
         check(boot["shape_keys"] == list(core.SHAPE_KEYS), f"shape_keys: {boot['shape_keys']}")

@@ -16,6 +16,8 @@
     { key: "buildup_end_ms", group: "window", name: "빌드업", help: "반사가 서서히 커지는 구간의 끝(끄면 없음)", step: 0.5, digits: 1, unit: "ms", toggle: true },
     { key: "air_max_db", group: "air", name: "공기 흡수", help: "초기 반사의 16 kHz 최대 감쇠", step: 0.1, digits: 1, unit: "dB" },
     { key: "early_peak_rel_db", group: "air", name: "정점 한계", help: "초기 반사 정점 한계(초기 반사 대비)", step: 0.1, digits: 1, unit: "dB" },
+    { key: "side_comp", group: "air", name: "측면 거리 보정", help: "측면/후방 채널의 가까운 귀 반사를 늘려 거리감 보정 (0=끔)", step: 0.05, digits: 2, unit: "" },
+    { key: "front_comp", group: "air", name: "전면 거리 보정", help: "전면 좌우 채널의 가까운 귀 반사를 늘려 거리감 보정 (0=끔)", step: 0.05, digits: 2, unit: "" },
   ];
   // 공간 패널: 입력 id와 값 이름
   const ROOM_FIELDS = [

@@ -187,6 +187,8 @@ def parse_args(argv=None):
                  "buildup-end-ms", "air-start-hz", "air-max-db", "early-peak-rel-db", "freq-decay",
                  "room-width-m", "room-depth-m", "room-height-m"):
         p.add_argument(f"--{name}", type=float)
+    p.add_argument("--side-comp", type=float, help="측면/후방 채널의 가까운 귀 DRR 보정 0.0 ~ 1.0 (기본 0=끔)")
+    p.add_argument("--front-comp", type=float, help="전면 채널의 가까운 귀 DRR 보정 0.0 ~ 1.0 (기본 0=끔)")
     p.add_argument("--low-ild", action=argparse.BooleanOptionalAction, default=None,
                    help="150~400 Hz 직접음 저역 ILD 보정 켜기/끄기 (기본 끔)")
     p.add_argument("--early-mode", default="auto", choices=("auto", "shift", "ceil", "synthetic"))
